@@ -1,0 +1,131 @@
+# DGS IPFS Pinning Service
+
+A containerized Kubo IPFS pinning service with a controlled HTTPS API, MongoDB quota tracking, and a public NoFetch gateway.
+
+## Services
+
+| Service | Purpose |
+| --- | --- |
+| `kubo` | Official Kubo node, pinned to `ipfs/kubo:v0.43.1` |
+| `app` | Bearer-authenticated pinning API |
+| `mongo` | Accounts, API tokens, pin ownership, and quota state |
+| `caddy` | HTTPS, public gateway routing, and app routing |
+
+Ports `5001` and `8080` are internal to Docker. The public Droplet exposes only:
+
+- TCP 80 for initial Caddy HTTP challenge
+- TCP 443 for HTTPS
+- TCP 4001 for Kubo
+- UDP 4001 for Kubo QUIC
+
+## Quick start
+
+1. Copy the environment template:
+
+   ```sh
+   cp .env.example .env
+   ```
+
+2. Set `PUBLIC_DOMAIN` to the service hostname and set `INITIAL_API_TOKEN` to a random secret generated separately.
+
+   ```sh
+   openssl rand -base64 48
+   ```
+
+3. Build and start the stack:
+
+   ```sh
+   docker compose up -d --build
+   docker compose logs -f
+   ```
+
+4. Use the bearer token for all pin operations:
+
+   ```sh
+   curl -H "Authorization: Bearer $INITIAL_API_TOKEN" \
+     https://pin.example.com/pins
+   ```
+
+Pin by CID:
+
+```sh
+curl -X POST \
+  -H "Authorization: Bearer $INITIAL_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"cid":"CID_TO_PIN","name":"example"}' \
+  https://pin.example.com/pins
+```
+
+Upload and pin a file:
+
+```sh
+curl -X POST \
+  -H "Authorization: Bearer $INITIAL_API_TOKEN" \
+  -F "file=@example.png" \
+  -F "name=example-image" \
+  https://pin.example.com/pins
+```
+
+List, inspect, and remove pins:
+
+```sh
+curl -H "Authorization: Bearer $INITIAL_API_TOKEN" https://pin.example.com/pins
+curl -H "Authorization: Bearer $INITIAL_API_TOKEN" https://pin.example.com/pins/REQUEST_ID
+curl -X DELETE -H "Authorization: Bearer $INITIAL_API_TOKEN" \
+  https://pin.example.com/pins/REQUEST_ID
+```
+
+Public gateway URLs:
+
+```text
+https://pin.example.com/ipfs/<CID>
+https://pin.example.com/ipns/<NAME>
+```
+
+The public gateway is configured with `Gateway.NoFetch=true`, so it does not retrieve arbitrary content from other nodes.
+
+## Kubo persistence
+
+The `kubo_data` volume stores:
+
+- The Kubo repository
+- The Kubo peer identity
+- Kubo configuration
+- Pinned blocks
+
+Do not remove this volume when recreating the container.
+
+## Backups
+
+Back up MongoDB and the Kubo volume. The Kubo volume contains the data needed to serve the pins and the peer identity. MongoDB contains user authorization and ownership metadata.
+
+Example backup commands:
+
+```sh
+docker compose exec mongo mongodump --archive=/data/db/mongo.archive
+docker run --rm \
+  -v dgs-ipfs-node_kubo_data:/data:ro \
+  -v "$PWD:/backup" \
+  alpine tar czf /backup/kubo-data.tar.gz -C /data .
+```
+
+The exact Docker volume prefix may differ by project directory. Use `docker volume ls` to confirm it.
+
+## Security
+
+- Never expose Kubo port `5001`.
+- Never commit `.env`.
+- Store `INITIAL_API_TOKEN` as a secret on DigitalOcean.
+- Use one strong random token until API users and scoped token creation are implemented.
+- Restrict the Droplet firewall to 22, 80, 443, 4001/tcp, and 4001/udp where SSH access is permitted.
+- Rebuild and rotate `INITIAL_API_TOKEN` to change initial credentials.
+- Recreate the stack without changing `kubo_data` or `mongo_data` to preserve identity and state.
+
+## Development
+
+```sh
+npm install
+npm test
+docker compose config
+```
+# ipfs-node
