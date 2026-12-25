@@ -23,7 +23,11 @@ services:
     environment:
       NODE_ENV: production
       PORT: 3000
-      MONGO_URI: ${MONGO_URI:?Set MONGO_URI to your DigitalOcean MongoDB connection URI}
+      MONGO_HOST: ${MONGO_HOST:?Set MONGO_HOST to your DigitalOcean MongoDB cluster hostname}
+      MONGO_USERNAME: ${MONGO_USERNAME:?Set MONGO_USERNAME to your MongoDB user}
+      MONGO_PASSWORD: ${MONGO_PASSWORD:?Set MONGO_PASSWORD to your MongoDB password}
+      MONGO_AUTH_SOURCE: ${MONGO_AUTH_SOURCE:-admin}
+      MONGO_REPLICA_SET: ${MONGO_REPLICA_SET:?Set MONGO_REPLICA_SET from your DigitalOcean connection details}
       MONGO_DB: ${MONGO_DB:-dgsc-ipfs}
       KUBO_RPC_URL: http://kubo:5001
       INITIAL_API_TOKEN: ${INITIAL_API_TOKEN}

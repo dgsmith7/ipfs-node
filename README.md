@@ -26,13 +26,21 @@ Ports `5001` and `8080` are internal to Docker. The public Droplet exposes only:
    cp .env.example .env
    ```
 
-2. Set `PUBLIC_DOMAIN` to the service hostname, set `INITIAL_API_TOKEN` to a random secret generated separately, and set `MONGO_URI` to the connection URI from your DigitalOcean Managed MongoDB cluster. Set `MONGO_DB` to the database permitted for that MongoDB user (`dgsc-ipfs` by default).
+2. Set `PUBLIC_DOMAIN` to the service hostname and `INITIAL_API_TOKEN` to a random secret generated separately. Configure MongoDB with the individual values from the DigitalOcean cluster's connection details:
+
+   - `MONGO_HOST`: cluster hostname only; do not include `mongodb+srv://`, credentials, a port, or a path. Choose the private/VPC hostname only if the Droplet is in the same VPC; otherwise use the public hostname.
+   - `MONGO_USERNAME` and `MONGO_PASSWORD`: the restricted database user's exact credentials. Enter the password as-is; do not URL-encode it. In `.env`, keep it single-quoted so characters such as `$` are not interpreted by Compose.
+   - `MONGO_AUTH_SOURCE`: `admin` (the default).
+   - `MONGO_REPLICA_SET`: replica set name from DigitalOcean's connection details.
+   - `MONGO_DB`: the database the user may access (`dgsc-ipfs` by default).
+
+   The app uses MongoDB SRV discovery and requires TLS. It supplies authentication and replica set settings as driver options, so credentials are not part of a connection URI. No port is needed because SRV DNS provides the cluster's node addresses and ports.
 
    ```sh
    openssl rand -base64 48
    ```
 
-   Keep the managed database URI secret. Do not commit `.env`.
+   Keep `.env` secret and do not commit it.
 
 3. Build and start the stack:
 
@@ -115,7 +123,7 @@ Also consider taking a DigitalOcean Volume snapshot and testing restore procedur
 
 - Never expose Kubo port `5001`.
 - Never commit `.env`.
-- Store `INITIAL_API_TOKEN` and `MONGO_URI` as secrets on DigitalOcean.
+- Store `INITIAL_API_TOKEN` and the MongoDB username/password as secrets on DigitalOcean.
 - Use one strong random token until API users and scoped token creation are implemented.
 - Restrict the Droplet firewall to 22, 80, 443, 4001/tcp, and 4001/udp where SSH access is permitted.
 - Recreate the stack without changing or reformatting the mounted `/mnt/dgsc_ipfs` volume to preserve Kubo identity and content.

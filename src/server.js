@@ -4,19 +4,19 @@ import helmet from "helmet";
 import multer from "multer";
 import { MongoClient } from "mongodb";
 import pino from "pino";
-import { positiveInteger, required } from "./config.js";
+import { mongoClientConfig, positiveInteger, required } from "./config.js";
 import { createKuboClient, KuboError } from "./kubo.js";
 
 const logger = pino({ level: process.env.LOG_LEVEL ?? "info" });
 const port = positiveInteger("PORT", 3000);
 const maxUploadBytes = positiveInteger("MAX_UPLOAD_BYTES", 100000000);
 const defaultCapacityBytes = positiveInteger("DEFAULT_CAPACITY_BYTES", 1000000000);
-const mongoUri = required("MONGO_URI");
 const mongoDbName = process.env.MONGO_DB ?? "ipfs_pinning";
 const kuboRpcUrl = required("KUBO_RPC_URL");
 const initialToken = required("INITIAL_API_TOKEN");
 
-const mongo = new MongoClient(mongoUri);
+const { uri: mongoUri, options: mongoOptions } = mongoClientConfig();
+const mongo = new MongoClient(mongoUri, mongoOptions);
 await mongo.connect();
 const db = mongo.db(mongoDbName);
 const users = db.collection("users");

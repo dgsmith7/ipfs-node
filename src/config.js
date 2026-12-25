@@ -1,5 +1,5 @@
-export function required(name) {
-  const value = process.env[name];
+export function required(name, env = process.env) {
+  const value = env[name];
   if (!value) throw new Error(`Missing required environment variable: ${name}`);
   return value;
 }
@@ -10,4 +10,26 @@ export function positiveInteger(name, fallback) {
     throw new Error(`${name} must be a positive integer`);
   }
   return value;
+}
+
+export function mongoClientConfig(env = process.env) {
+  const host = required("MONGO_HOST", env);
+  const hostnamePattern =
+    /^(?=.{1,253}$)(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)+[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i;
+  if (!hostnamePattern.test(host)) {
+    throw new Error("MONGO_HOST must be a cluster hostname without a scheme, port, or path");
+  }
+
+  return {
+    uri: `mongodb+srv://${host}/admin`,
+    options: {
+      auth: {
+        username: required("MONGO_USERNAME", env),
+        password: required("MONGO_PASSWORD", env),
+      },
+      authSource: env.MONGO_AUTH_SOURCE || "admin",
+      replicaSet: required("MONGO_REPLICA_SET", env),
+      tls: true,
+    },
+  };
 }
