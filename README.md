@@ -8,7 +8,7 @@ A containerized Kubo IPFS pinning service with a controlled HTTPS API, MongoDB q
 | --- | --- |
 | `kubo` | Official Kubo node, pinned to `ipfs/kubo:v0.43.1` |
 | `app` | Bearer-authenticated pinning API |
-| `mongo` | Accounts, API tokens, pin ownership, and quota state |
+| DigitalOcean Managed MongoDB | Pin ownership, API tokens, and quota state |
 | `caddy` | HTTPS, public gateway routing, and app routing |
 
 Ports `5001` and `8080` are internal to Docker. The public Droplet exposes only:
@@ -26,11 +26,13 @@ Ports `5001` and `8080` are internal to Docker. The public Droplet exposes only:
    cp .env.example .env
    ```
 
-2. Set `PUBLIC_DOMAIN` to the service hostname and set `INITIAL_API_TOKEN` to a random secret generated separately.
+2. Set `PUBLIC_DOMAIN` to the service hostname, set `INITIAL_API_TOKEN` to a random secret generated separately, and set `MONGO_URI` to the connection URI from your DigitalOcean Managed MongoDB cluster. Set `MONGO_DB` to the database permitted for that MongoDB user (`dgsc-ipfs` by default).
 
    ```sh
    openssl rand -base64 48
    ```
+
+   Keep the managed database URI secret. Do not commit `.env`.
 
 3. Build and start the stack:
 
@@ -97,12 +99,11 @@ Do not remove this volume when recreating the container.
 
 ## Backups
 
-Back up MongoDB and the Kubo volume. The Kubo volume contains the data needed to serve the pins and the peer identity. MongoDB contains user authorization and ownership metadata.
+Back up the Kubo volume, which contains the blocks and peer identity. Back up the managed MongoDB data using DigitalOcean's database backup/restore options or a database export; it contains pin ownership and API token metadata.
 
-Example backup commands:
+Example Kubo volume backup:
 
 ```sh
-docker compose exec mongo mongodump --archive=/data/db/mongo.archive
 docker run --rm \
   -v dgs-ipfs-node_kubo_data:/data:ro \
   -v "$PWD:/backup" \
@@ -115,11 +116,10 @@ The exact Docker volume prefix may differ by project directory. Use `docker volu
 
 - Never expose Kubo port `5001`.
 - Never commit `.env`.
-- Store `INITIAL_API_TOKEN` as a secret on DigitalOcean.
+- Store `INITIAL_API_TOKEN` and `MONGO_URI` as secrets on DigitalOcean.
 - Use one strong random token until API users and scoped token creation are implemented.
 - Restrict the Droplet firewall to 22, 80, 443, 4001/tcp, and 4001/udp where SSH access is permitted.
-- Rebuild and rotate `INITIAL_API_TOKEN` to change initial credentials.
-- Recreate the stack without changing `kubo_data` or `mongo_data` to preserve identity and state.
+- Recreate the stack without changing `kubo_data` to preserve Kubo identity and content.
 
 ## Development
 
