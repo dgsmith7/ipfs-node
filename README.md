@@ -88,29 +88,28 @@ The public gateway is configured with `Gateway.NoFetch=true`, so it does not ret
 
 ## Kubo persistence
 
-The `kubo_data` volume stores:
+The DigitalOcean Block Storage volume must be mounted on the Droplet at `/mnt/dgsc_ipfs` before starting Compose. It is bind-mounted into Kubo and stores:
 
 - The Kubo repository
 - The Kubo peer identity
 - Kubo configuration
 - Pinned blocks
 
-Do not remove this volume when recreating the container.
+Verify the mount with `findmnt --mountpoint /mnt/dgsc_ipfs` before starting the stack. If the mount is missing, Docker may write Kubo data to the Droplet's root disk instead. The current `StorageMax` is 10 GB, leaving room on a 20 GB volume for repository and filesystem overhead. Do not remove or reformat the volume when recreating the container.
 
 ## Backups
 
 Back up the Kubo volume, which contains the blocks and peer identity. Back up the managed MongoDB data using DigitalOcean's database backup/restore options or a database export; it contains pin ownership and API token metadata.
 
-Example Kubo volume backup:
+For a filesystem archive, stop Kubo while copying the repository:
 
 ```sh
-docker run --rm \
-  -v dgs-ipfs-node_kubo_data:/data:ro \
-  -v "$PWD:/backup" \
-  alpine tar czf /backup/kubo-data.tar.gz -C /data .
+docker compose stop kubo
+sudo tar -C /mnt/dgsc_ipfs -czf "$PWD/kubo-data.tar.gz" .
+docker compose start kubo
 ```
 
-The exact Docker volume prefix may differ by project directory. Use `docker volume ls` to confirm it.
+Also consider taking a DigitalOcean Volume snapshot and testing restore procedures.
 
 ## Security
 
@@ -119,7 +118,7 @@ The exact Docker volume prefix may differ by project directory. Use `docker volu
 - Store `INITIAL_API_TOKEN` and `MONGO_URI` as secrets on DigitalOcean.
 - Use one strong random token until API users and scoped token creation are implemented.
 - Restrict the Droplet firewall to 22, 80, 443, 4001/tcp, and 4001/udp where SSH access is permitted.
-- Recreate the stack without changing `kubo_data` to preserve Kubo identity and content.
+- Recreate the stack without changing or reformatting the mounted `/mnt/dgsc_ipfs` volume to preserve Kubo identity and content.
 
 ## Development
 

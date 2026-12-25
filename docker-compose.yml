@@ -49,7 +49,7 @@ services:
       GOMAXPROCS: "2"
       GOMEMLIMIT: "1800MiB"
     volumes:
-      - kubo_data:/data/ipfs
+      - /mnt/dgsc_ipfs:/data/ipfs
       - ./container-init.d:/container-init.d:ro
     ports:
       - "4001:4001"
@@ -58,4 +58,3 @@ services:
 volumes:
   caddy_data:
   caddy_config:
-  kubo_data:
