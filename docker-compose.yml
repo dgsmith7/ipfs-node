@@ -42,12 +42,14 @@ services:
       retries: 3
 
   kubo:
-    image: ipfs/kubo:v0.43.1
+    image: ipfs/kubo:v0.43.2
     restart: unless-stopped
+    cpus: 2.0
+    mem_limit: 3g
     environment:
       IPFS_PROFILE: server
       GOMAXPROCS: "2"
-      GOMEMLIMIT: "1800MiB"
+      GOMEMLIMIT: "2500MiB"
     volumes:
       - /mnt/dgsc_ipfs:/data/ipfs
       - ./container-init.d:/container-init.d:ro

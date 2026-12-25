@@ -6,7 +6,7 @@ A containerized Kubo IPFS pinning service with a controlled HTTPS API, MongoDB q
 
 | Service | Purpose |
 | --- | --- |
-| `kubo` | Official Kubo node, pinned to `ipfs/kubo:v0.43.1` |
+| `kubo` | Official Kubo node, pinned to `ipfs/kubo:v0.43.2` |
 | `app` | Bearer-authenticated pinning API |
 | DigitalOcean Managed MongoDB | Pin ownership, API tokens, and quota state |
 | `caddy` | HTTPS, public gateway routing, and app routing |
@@ -95,7 +95,7 @@ The DigitalOcean Block Storage volume must be mounted on the Droplet at `/mnt/dg
 - Kubo configuration
 - Pinned blocks
 
-Verify the mount with `findmnt --mountpoint /mnt/dgsc_ipfs` before starting the stack. If the mount is missing, Docker may write Kubo data to the Droplet's root disk instead. The current `StorageMax` is 10 GB, leaving room on a 20 GB volume for repository and filesystem overhead. Do not remove or reformat the volume when recreating the container.
+Verify the mount with `findmnt --mountpoint /mnt/dgsc_ipfs` before starting the stack. If the mount is missing, Docker may write Kubo data to the Droplet's root disk instead. The current `StorageMax` is 10 GB, leaving room on a 20 GB volume for repository and filesystem overhead. Kubo is limited to 2 CPUs and 3 GB of memory, with Go's memory target set to 2500 MiB. Do not remove or reformat the volume when recreating the container.
 
 ## Backups
 
