@@ -1,0 +1,5 @@
+.git
+.env
+scratch
+node_modules
+logs

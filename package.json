@@ -1,0 +1,21 @@
+{
+  "name": "dgs-ipfs-pinning-service",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "helmet": "^8.1.0",
+    "mongodb": "^8.0.0",
+    "multer": "^2.0.1",
+    "pino": "^9.7.0"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

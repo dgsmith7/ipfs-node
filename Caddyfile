@@ -1,0 +1,31 @@
+{
+	admin off
+}
+
+{$PUBLIC_DOMAIN:localhost} {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+	}
+
+	@gateway {
+		path /ipfs/* /ipns/*
+	}
+	handle @gateway {
+		reverse_proxy kubo:8080
+	}
+
+	handle /health/* {
+		reverse_proxy app:3000
+	}
+
+	handle /pins* {
+		reverse_proxy app:3000
+	}
+
+	handle {
+		respond "Not Found" 404
+	}
+}
