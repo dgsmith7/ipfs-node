@@ -31,10 +31,9 @@ Ports `5001` and `8080` are internal to Docker. The public Droplet exposes only:
    - `MONGO_HOST`: cluster hostname only; do not include `mongodb+srv://`, credentials, a port, or a path. Choose the private/VPC hostname only if the Droplet is in the same VPC; otherwise use the public hostname.
    - `MONGO_USERNAME` and `MONGO_PASSWORD`: the restricted database user's exact credentials. Enter the password as-is; do not URL-encode it. In `.env`, keep it single-quoted so characters such as `$` are not interpreted by Compose.
    - `MONGO_AUTH_SOURCE`: `admin` (the default).
-   - `MONGO_REPLICA_SET`: replica set name from DigitalOcean's connection details.
    - `MONGO_DB`: the database the user may access (`dgsc-ipfs` by default).
 
-   The app uses MongoDB SRV discovery and requires TLS. It supplies authentication and replica set settings as driver options, so credentials are not part of a connection URI. No port is needed because SRV DNS provides the cluster's node addresses and ports.
+   The app uses MongoDB SRV discovery and requires TLS. It supplies authentication settings as driver options, so credentials are not part of a connection URI. The driver discovers the replica set from SRV/DNS and the cluster handshake; `MONGO_REPLICA_SET` is optional if you want to specify it explicitly. No port is needed because SRV DNS provides the cluster's node addresses and ports.
 
    ```sh
    openssl rand -base64 48

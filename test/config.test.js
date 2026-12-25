@@ -47,3 +47,17 @@ test("mongoClientConfig rejects a host containing URI components", () => {
     /cluster hostname/
   );
 });
+
+test("mongoClientConfig allows SRV to discover the replica set", () => {
+  const config = mongoClientConfig({
+    MONGO_HOST: "db-mongodb-nyc3-12345.mongo.ondigitalocean.com",
+    MONGO_USERNAME: "ipfs-app",
+    MONGO_PASSWORD: "secret",
+  });
+
+  assert.deepEqual(config.options, {
+    auth: { username: "ipfs-app", password: "secret" },
+    authSource: "admin",
+    tls: true,
+  });
+});

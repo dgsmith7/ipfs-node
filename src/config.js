@@ -20,16 +20,17 @@ export function mongoClientConfig(env = process.env) {
     throw new Error("MONGO_HOST must be a cluster hostname without a scheme, port, or path");
   }
 
-  return {
-    uri: `mongodb+srv://${host}/admin`,
-    options: {
-      auth: {
-        username: required("MONGO_USERNAME", env),
-        password: required("MONGO_PASSWORD", env),
-      },
-      authSource: env.MONGO_AUTH_SOURCE || "admin",
-      replicaSet: required("MONGO_REPLICA_SET", env),
-      tls: true,
+  const options = {
+    auth: {
+      username: required("MONGO_USERNAME", env),
+      password: required("MONGO_PASSWORD", env),
     },
+    authSource: env.MONGO_AUTH_SOURCE || "admin",
+    tls: true,
   };
+
+  const replicaSet = env.MONGO_REPLICA_SET?.trim();
+  if (replicaSet) options.replicaSet = replicaSet;
+
+  return { uri: `mongodb+srv://${host}/admin`, options };
 }

@@ -27,7 +27,7 @@ services:
       MONGO_USERNAME: ${MONGO_USERNAME:?Set MONGO_USERNAME to your MongoDB user}
       MONGO_PASSWORD: ${MONGO_PASSWORD:?Set MONGO_PASSWORD to your MongoDB password}
       MONGO_AUTH_SOURCE: ${MONGO_AUTH_SOURCE:-admin}
-      MONGO_REPLICA_SET: ${MONGO_REPLICA_SET:?Set MONGO_REPLICA_SET from your DigitalOcean connection details}
+      MONGO_REPLICA_SET: ${MONGO_REPLICA_SET:-}
       MONGO_DB: ${MONGO_DB:-dgsc-ipfs}
       KUBO_RPC_URL: http://kubo:5001
       INITIAL_API_TOKEN: ${INITIAL_API_TOKEN}
