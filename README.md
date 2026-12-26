@@ -41,14 +41,16 @@ Ports `5001` and `8080` are internal to Docker. The public Droplet exposes only:
 
    Keep `.env` secret and do not commit it.
 
-3. Build and start the stack:
+3. Before relying on automatic container restarts on the Droplet, install the [Docker startup guard](#guard-docker-startup).
+
+4. Build and start the stack:
 
    ```sh
    docker compose up -d --build
    docker compose logs -f
    ```
 
-4. Use the bearer token for all pin operations:
+5. Use the bearer token for all pin operations:
 
    ```sh
    curl -H "Authorization: Bearer $INITIAL_API_TOKEN" \
@@ -103,6 +105,40 @@ The DigitalOcean Block Storage volume must be mounted on the Droplet at `/mnt/dg
 - Pinned blocks
 
 Verify the mount with `findmnt --mountpoint /mnt/dgsc_ipfs` before starting the stack. If the mount is missing, Docker may write Kubo data to the Droplet's root disk instead. The current `StorageMax` is 10 GB, leaving room on a 20 GB volume for repository and filesystem overhead. Kubo is limited to 2 CPUs and 3 GB of memory, with Go's memory target set to 2500 MiB. Do not remove or reformat the volume when recreating the container.
+
+### Guard Docker startup
+
+On the systemd-based Droplet, install the Docker service drop-in below to require the mounted DigitalOcean volume before Docker starts or automatically restarts containers. It checks both the exact mount point and the expected device, `/dev/disk/by-id/scsi-0DO_Volume_dgsc-ipfs`. If either check fails, Docker fails to start rather than starting Kubo against the root filesystem.
+
+**This is a Docker-wide dependency:** every container on the Droplet will be unavailable if the volume is unavailable at Docker startup. Restarting Docker to activate the guard interrupts running containers. If other applications use Docker, plan for this outage. The guard does not prevent an administrator from unmounting or detaching the volume after Docker has started; do not do so while Kubo is running. It also does not protect a Docker daemon started outside this systemd service.
+
+From the project directory on the Droplet, first check the current volume without changing it:
+
+```sh
+findmnt --mountpoint /mnt/dgsc_ipfs
+sh deployment/ipfs-volume-guard.sh /mnt/dgsc_ipfs /dev/disk/by-id/scsi-0DO_Volume_dgsc-ipfs
+```
+
+The guard prints nothing and exits successfully when the mount is correct. If either command fails, stop and investigate; do not format the volume. Then install the guard and systemd drop-in:
+
+```sh
+sudo install -m 755 deployment/ipfs-volume-guard.sh /usr/local/sbin/ipfs-volume-guard
+sudo install -d -m 755 /etc/systemd/system/docker.service.d
+sudo install -m 644 deployment/ipfs-volume-guard.conf /etc/systemd/system/docker.service.d/ipfs-volume-guard.conf
+sudo systemctl daemon-reload
+sudo systemctl restart docker
+```
+
+After the restart, verify the guard and service:
+
+```sh
+sudo systemctl is-active docker
+sudo systemctl show docker -p RequiresMountsFor -p ExecStartPre
+docker compose ps
+curl -fsS https://YOUR_DOMAIN/health/ready
+```
+
+If Docker cannot start, inspect `sudo journalctl -u docker -b --no-pager` and verify the volume with `findmnt --mountpoint /mnt/dgsc_ipfs`. Restore the correct mount before retrying `sudo systemctl reset-failed docker` and `sudo systemctl start docker`. Do not reformat the volume. If necessary after Docker is running, use `docker compose up -d` from the project directory to start the stack.
 
 ## Backups
 
