@@ -1,3 +1,5 @@
+import { openAsBlob } from "node:fs";
+
 export class KuboError extends Error {
   constructor(message, status = 502) {
     super(message);
@@ -36,37 +38,137 @@ export function createKuboClient(baseUrl) {
     }
   }
 
+  async function hasPinOfType(cid, type) {
+    const url = new URL("/api/v0/pin/ls", baseUrl);
+    url.searchParams.set("arg", cid);
+    url.searchParams.set("type", type);
+    const response = await fetch(url, { method: "POST", signal: AbortSignal.timeout(30000) });
+    const text = await response.text();
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw new KuboError("Invalid Kubo pin status response");
+    }
+    if (!response.ok) {
+      if (data.Message === `path '${cid}' is not pinned`) return false;
+      throw new KuboError(`Kubo pin status failed: ${data.Message || response.status}`);
+    }
+    if (!data.Keys || typeof data.Keys !== "object" || Object.keys(data.Keys).length !== 1) {
+      throw new KuboError("Invalid Kubo pin status response");
+    }
+    return true;
+  }
+
   return {
     async add(file) {
       const form = new FormData();
-      form.append("file", new Blob([file.buffer], { type: file.mimetype || "application/octet-stream" }), file.originalname);
-      const result = await rpc("add", { body: form, timeout: 300000 });
+      const blob = await openAsBlob(file.path, { type: file.mimetype || "application/octet-stream" });
+      form.append("file", blob, file.originalname);
+      const result = await rpc("add", { query: { pin: false }, body: form, timeout: 300000 });
       if (!result.Hash) throw new KuboError("Kubo did not return an uploaded CID");
-      return { cid: result.Hash, size: Number(result.Size ?? 0) };
+      return { cid: result.Hash };
     },
 
-    async statCid(cid) {
-      const data = await rpc("block/stat", {
-        query: { arg: cid },
-        timeout: 30000,
+    async canonicalCid(cid) {
+      const data = await rpc("cid/base32", { query: { arg: cid } });
+      if (data.ErrorMsg || !data.Formatted) throw new KuboError("CID could not be normalized", 400);
+      return data.Formatted;
+    },
+
+    async statCid(cid, maxBytes, maxBlocks) {
+      const url = new URL("/api/v0/dag/stat", baseUrl);
+      url.searchParams.set("arg", cid);
+      url.searchParams.set("progress", "true");
+      const abort = new AbortController();
+      const response = await fetch(url, {
+        method: "POST",
+        signal: AbortSignal.any([abort.signal, AbortSignal.timeout(300000)]),
       });
-      if (!data.Key) throw new KuboError("CID could not be resolved");
-      return { cid: data.Key, size: Number(data.CumulativeSize ?? data.Size ?? 0) };
+      if (!response.ok || !response.body) {
+        throw new KuboError(`Kubo DAG statistics failed: ${await response.text()}`);
+      }
+
+      let buffer = "";
+      let final;
+      let emptyProgress = false;
+      try {
+        for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+          buffer += chunk;
+          if (buffer.length > 1024 * 1024) throw new KuboError("Kubo DAG statistics response exceeded its limit");
+          let newline;
+          while ((newline = buffer.indexOf("\n")) !== -1) {
+            const line = buffer.slice(0, newline);
+            buffer = buffer.slice(newline + 1);
+            if (!line.trim()) continue;
+            let data;
+            try {
+              data = JSON.parse(line);
+            } catch {
+              throw new KuboError("Invalid Kubo DAG statistics response");
+            }
+            if (!data || !Array.isArray(data.DagStats) || data.DagStats.length !== 1 ||
+                !Number.isSafeInteger(data.DagStats[0].NumBlocks) || data.DagStats[0].NumBlocks < 1) {
+              throw new KuboError("Invalid Kubo DAG statistics response");
+            }
+            if (maxBlocks !== undefined && data.DagStats[0].NumBlocks > maxBlocks) {
+              throw new KuboError("Pin exceeds the allowed block count", 413);
+            }
+            if (data.TotalSize === undefined && data.DagStats?.length === 1 &&
+                data.DagStats[0].NumBlocks === 1 && (data.DagStats[0].Size ?? 0) === 0) {
+              emptyProgress = true;
+              continue;
+            }
+            if (!Number.isSafeInteger(data.TotalSize) || data.TotalSize < 0) {
+              throw new KuboError("Invalid Kubo DAG size");
+            }
+            if (maxBytes !== undefined && data.TotalSize > maxBytes) {
+              throw new KuboError("Pin exceeds the allowed size", 413);
+            }
+            if (Number.isSafeInteger(data.UniqueBlocks) && data.UniqueBlocks > 0) final = data;
+          }
+        }
+        if (buffer.trim()) throw new KuboError("Incomplete Kubo DAG statistics response");
+        if (!final && emptyProgress) {
+          const format = await rpc("cid/format", { query: { arg: cid, f: "%c" } });
+          const block = await rpc("block/stat", { query: { arg: cid } });
+          if (format.Formatted === "raw" && block.Key && block.Size === 0) return { cid, size: 0 };
+        }
+        if (!final) throw new KuboError("Incomplete Kubo DAG statistics response");
+        return { cid, size: final.TotalSize };
+      } finally {
+        abort.abort();
+      }
     },
 
-    async pinAdd(cid, name) {
+    async isPinned(cid) {
+      return hasPinOfType(cid, "recursive");
+    },
+
+    async isDirectlyPinned(cid) {
+      return hasPinOfType(cid, "direct");
+    },
+
+    async pinAdd(cid) {
       const result = await rpc("pin/add", {
-        query: { arg: cid, name },
+        query: { arg: cid },
         timeout: 300000,
       });
-      return result.Pins ?? [];
+      if (!Array.isArray(result.Pins) || result.Pins.length === 0) {
+        throw new KuboError("Kubo did not confirm the pin");
+      }
+      return result.Pins;
     },
 
     async pinRemove(cid) {
-      return rpc("pin/rm", {
+      const result = await rpc("pin/rm", {
         query: { arg: cid },
         timeout: 300000,
       });
+      if (!Array.isArray(result.Pins) || result.Pins.length === 0) {
+        throw new KuboError("Kubo did not confirm pin removal");
+      }
+      return result;
     },
 
     async pinList() {
