@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mongoClientConfig, positiveInteger } from "../src/config.js";
+import { adminOwnerUpdate, mongoClientConfig, positiveInteger } from "../src/config.js";
 
 test("positiveInteger accepts a safe positive environment value", () => {
   process.env.TEST_POSITIVE_INTEGER = "42";
@@ -13,6 +13,15 @@ test("positiveInteger rejects invalid values", () => {
     () => positiveInteger("TEST_POSITIVE_INTEGER", 10),
     /positive integer/
   );
+});
+
+test("admin quota is seeded by default but changed on existing accounts only when explicitly configured", () => {
+  const defaultUpdate = adminOwnerUpdate(1000);
+  assert.equal(defaultUpdate.$setOnInsert.capacityBytes, 1000);
+  assert.equal(defaultUpdate.$set, undefined);
+  const explicitUpdate = adminOwnerUpdate(1000, 6000);
+  assert.equal(explicitUpdate.$setOnInsert.capacityBytes, undefined);
+  assert.equal(explicitUpdate.$set.capacityBytes, 6000);
 });
 
 test("mongoClientConfig keeps credentials separate and requires TLS", () => {

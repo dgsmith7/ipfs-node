@@ -1,0 +1,7 @@
+import /etc/caddy/Caddyfile
+
+{$PORTAL_DOMAIN:portal.localhost} {
+	reverse_proxy portal:3000 {
+		header_up X-Portal-Client-IP {remote_host}
+	}
+}

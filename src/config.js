@@ -12,6 +12,20 @@ export function positiveInteger(name, fallback) {
   return value;
 }
 
+export function adminOwnerUpdate(defaultCapacityBytes, adminCapacityBytes) {
+  return {
+    $setOnInsert: {
+      ownerId: "admin",
+      name: "Administrator",
+      status: "active",
+      ...(adminCapacityBytes === undefined ? { capacityBytes: defaultCapacityBytes } : {}),
+      volumeBytes: 0,
+      createdAt: new Date(),
+    },
+    ...(adminCapacityBytes === undefined ? {} : { $set: { capacityBytes: adminCapacityBytes } }),
+  };
+}
+
 export function mongoClientConfig(env = process.env) {
   const host = required("MONGO_HOST", env);
   const hostnamePattern =

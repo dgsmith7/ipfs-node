@@ -32,11 +32,23 @@ services:
       KUBO_RPC_URL: http://kubo:5001
       INITIAL_API_TOKEN: ${INITIAL_API_TOKEN}
       DEFAULT_CAPACITY_BYTES: ${DEFAULT_CAPACITY_BYTES:-1000000000}
+      ADMIN_CAPACITY_BYTES: ${ADMIN_CAPACITY_BYTES:-}
+      GUEST_CAPACITY_BYTES: ${GUEST_CAPACITY_BYTES:-2000000000}
+      GUEST_ACCOUNT_CAPACITY_BYTES: ${GUEST_ACCOUNT_CAPACITY_BYTES:-250000000}
+      IPFS_VOLUME_MONITOR_PATH: /ipfs-volume-monitor
+      DISK_GUEST_STOP_PERCENT: ${DISK_GUEST_STOP_PERCENT:-85}
+      DISK_ADMIN_STOP_PERCENT: ${DISK_ADMIN_STOP_PERCENT:-90}
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-100000000}
       MAX_PIN_BYTES: ${MAX_PIN_BYTES:-100000000}
       MAX_DAG_BLOCKS: ${MAX_DAG_BLOCKS:-100000}
     volumes:
       - app_lock:/app-lock
+      - type: bind
+        source: /mnt/dgsc_ipfs/.capacity-monitor
+        target: /ipfs-volume-monitor
+        read_only: true
+        bind:
+          create_host_path: false
     depends_on:
       kubo:
         condition: service_healthy

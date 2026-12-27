@@ -41,16 +41,18 @@ Ports `5001` and `8080` are internal to Docker. The public Droplet exposes only:
 
    Keep `.env` secret and do not commit it.
 
-3. Before relying on automatic container restarts on the Droplet, install the [Docker startup guard](#guard-docker-startup).
+3. Prepare the separate disk-monitor directory as described in [Disk capacity safeguards](#disk-capacity-safeguards). The app cannot start without it.
 
-4. Build and start the stack:
+4. Before relying on automatic container restarts on the Droplet, install the [Docker startup guard](#guard-docker-startup).
+
+5. Build and start the stack:
 
    ```sh
    docker compose up -d --build
    docker compose logs -f
    ```
 
-5. Use the bearer token for all pin operations:
+6. Use the bearer token for all pin operations:
 
    ```sh
    curl -H "Authorization: Bearer $INITIAL_API_TOKEN" \
@@ -86,6 +88,38 @@ curl -X DELETE -H "Authorization: Bearer $INITIAL_API_TOKEN" \
   https://pin.example.com/pins/REQUEST_ID
 ```
 
+The list returns up to 100 records in `results`, a per-page `count`, and a `next` cursor. If `next` is not null, pass it unchanged as the `before` query parameter (URL-encoded) until `next` is null. Records are ordered newest first; concurrent pin changes can affect subsequent pages, so the listing is not a snapshot.
+
+### API tokens
+
+The initial admin token can create individually named tokens for the same owner. Token values are returned **only once**, at creation; save them as secrets. They are stored as hashes, not plaintext. Each token can be listed and revoked independently:
+
+```sh
+curl -X POST -H "Authorization: Bearer $INITIAL_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"NFT factory","scopes":["pins:read","pins:write"]}' \
+  https://pin.example.com/tokens
+curl -H "Authorization: Bearer $INITIAL_API_TOKEN" https://pin.example.com/tokens
+curl -X DELETE -H "Authorization: Bearer $INITIAL_API_TOKEN" \
+  https://pin.example.com/tokens/TOKEN_ID
+```
+
+`pins:read` permits listing and inspecting pins; `pins:write` permits creating and removing pins and, for compatibility, also permits reading them. `tokens:manage` permits managing the owner's non-admin tokens and delegating only scopes the calling token has. It is powerful: a compromised management token could create additional tokens or revoke existing non-admin tokens. `admin:storage:read` permits only the private storage summary; only an admin-scoped token can grant it. Admin-scoped tokens cannot be created through this endpoint or revoked by a non-admin token. Tokens cannot manage another owner's tokens. The list includes revoked tokens and returns up to 100 per page in descending token ID order. When `next` is not null, request `/tokens?before=NEXT` using that value to retrieve the next page.
+
+The initial admin token remains a bootstrap credential; store it securely and use a narrower token for applications. Revoking the initial admin token without another admin credential requires database intervention to regain admin access. Guest browser accounts, registration, and a token-management dashboard are not implemented yet.
+
+The API has a foundation for guest provisioning, but it does not yet issue invitations or let guests register. Only an active `admin` owner using an admin-scoped token can grant the `guests:provision` scope. A token with that scope can create guest owners, so keep it server-side, protect it as a secret, and revoke it if compromised; it cannot manage tokens or pins by itself. Do not configure or send invitations until the redemption workflow is implemented.
+
+`PUT /admin/guests/guest_UUID` requires that scoped token or the active `admin` owner's admin-scoped token. `UUID` must be a lowercase version-4 UUID; the caller must generate and persist it securely before the first attempt and reuse it for retries. Send no request fields. The response is `{"ownerId":"guest_UUID","capacityBytes":250000000}` (using the stored quota). Repeating the request leaves an existing active provisioned guest unchanged; a disabled or incompatible owner returns HTTP 409 and is never reactivated or overwritten. A successful response alone does not create portal credentials or access tokens.
+
+For private storage monitoring, `GET /admin/storage` requires an active owner and an admin-scoped or `admin:storage:read` bearer token. It returns admin and combined guest logical quota usage, Kubo's reported repository size and storage target, and Kubo-volume and upload-filesystem capacity:
+
+```sh
+curl -H "Authorization: Bearer $INITIAL_API_TOKEN" https://pin.example.com/admin/storage
+```
+
+These are point-in-time figures and can change during pin operations. The repository size and target are not filesystem usage or a hard disk limit. Filesystem usage uses the same available-block basis as the disk safeguards; it includes blocks reserved by the filesystem and may differ from `df`. Continue using independent disk alerts; the dashboard is not an alerting system.
+
 Public gateway URLs:
 
 ```text
@@ -95,13 +129,41 @@ https://pin.example.com/ipns/<NAME>
 
 The public gateway is configured with `Gateway.NoFetch=true`, so it does not retrieve arbitrary content from other nodes.
 
+### Optional public portal
+
+The separate `dgs-ipfs-service` repository contains a new read-only portal and instructions to build the `dgs-ipfs-portal:local` image. It is not included in the default Compose stack. After the image is built on the Docker host, an optional overlay routes a separate hostname to it:
+
+```sh
+PORTAL_DOMAIN=pin.example.com docker compose -f docker-compose.yml -f docker-compose.portal.yml config
+```
+
+Set `PORTAL_DOMAIN` to a hostname **different from** `PUBLIC_DOMAIN`, with DNS pointing to the Droplet before enabling the overlay. The original gateway, API, and health URLs remain on `PUBLIC_DOMAIN`; portal and gateway content have different browser origins. Do not enable the overlay until DNS and TLS are ready, the image is available on the host, and the backup/restore procedure has been tested. This public portal overlay does not enable administrator authentication. Separating hostnames alone does not replace CSRF and cookie protections.
+
+An additional `docker-compose.portal-auth.yml` overlay is being developed for opt-in administrator authentication and a read-only dashboard. It is not enabled by the public portal overlay and should not be deployed yet; consult the portal repository's setup and limitations before using it. The invitation workflow and administrative management actions are not yet implemented.
+
 ## Pin safety and limits
 
 Pin changes are serialized by one app instance. The `app_lock` Docker volume prevents two instances in the **same Compose project on the same Docker host** from running at once. Do not run another app instance using a different Compose project, Docker host, or lock volume against the same MongoDB and Kubo node, and do not modify Kubo pins directly while the service is running. Those operations bypass the lock.
 
 Quota is charged separately to each owner for the encoded, unique blocks reachable from each pinned root. Duplicate references to the same root by the same owner count once; different roots are charged separately even when they share blocks. `MAX_UPLOAD_BYTES` limits the incoming file size (default 100,000,000 bytes). `MAX_PIN_BYTES` limits the measured DAG size for a new file or CID (default 100,000,000 bytes), and `MAX_DAG_BLOCKS` limits its distinct blocks (default 100,000). DAG encoding overhead means a file just below the upload limit may exceed the pin limit. Once eight pin changes are waiting, additional changes receive HTTP 503; retry later.
 
+The initial configuration in `.env.example` sets `ADMIN_CAPACITY_BYTES=6000000000` (6 GB) for the `admin` owner and `GUEST_CAPACITY_BYTES=2000000000` (2 GB) shared across all other owners. Each guest is also subject to their own `capacityBytes` quota; shared CIDs are charged to each guest separately. `GUEST_ACCOUNT_CAPACITY_BYTES` defaults to 250,000,000 bytes for newly provisioned guests only; changing it does not alter existing guest quotas or reserve space in the shared budget. Change these environment values and recreate the app to adjust the budgets. `ADMIN_CAPACITY_BYTES` overrides the admin's stored quota at each app startup, including for an existing account. If it is unset, an existing admin quota is left unchanged, while `DEFAULT_CAPACITY_BYTES` (default 1 GB) sets the capacity of a newly created admin. Lowering a quota does not remove existing pins, but can prevent new ones. These accounting limits do not reserve physical disk space for the admin and are not a physical disk cap.
+
 Uploads are spooled to the app container's temporary filesystem, so the Droplet's root disk needs enough free space for an upload. Remote CID traversal is stopped when the observed size, block-count limit, or timeout is reached. Kubo may already have fetched and cached blocks before cancellation, so these limits and owner quotas are **not a hard physical disk limit**. Monitor both the Kubo volume and root filesystem. Failed requests may leave unpinned cached blocks; Kubo garbage collection is separate. Do not run manual garbage collection concurrently with pin operations.
+
+### Disk capacity safeguards
+
+Before a new pin, the API checks the Kubo volume and the filesystem holding temporary uploads. By default, new guest pins are refused at or above 85% and admin pins at or above 90% on either filesystem. Configure these with `DISK_GUEST_STOP_PERCENT` and `DISK_ADMIN_STOP_PERCENT` (integers from 1 to 100; the guest threshold cannot exceed the admin threshold). If either filesystem cannot be measured, new pins fail closed with HTTP 503. Existing duplicate-CID requests can still return their existing record; deletion is not blocked by these thresholds.
+
+The percentage is `(total blocks - blocks available to an unprivileged process) / total blocks`, so reserved filesystem blocks count as unavailable and the percentage may differ from `df`. These are preflight checks, **not hard disk caps**: content fetched by an in-flight request or recovery of an earlier operation may still use space. They do not replace the external disk alerts. A failed recovery can still prevent a deletion for reasons unrelated to this guard.
+
+The API reads the filesystem through an **empty directory** mounted read-only, not through the Kubo repository itself. Before deploying this version, first verify that the expected volume is mounted using the two commands in [Guard Docker startup](#guard-docker-startup). Then create the monitor directory on that volume:
+
+```sh
+sudo mkdir -m 755 /mnt/dgsc_ipfs/.capacity-monitor
+```
+
+If it already exists, verify it is an empty, accessible directory on the correct mounted volume, not a symlink; do not overwrite or remove its contents. Compose refuses to create the bind source automatically, so a missing directory prevents the app from starting. Do not create the directory on the root filesystem when the volume is missing.
 
 Pin and delete intents are stored before changing Kubo. On startup and before later changes, the app retries unfinished operations; if recovery fails, it reports an error rather than proceeding with more changes. A client that receives an error or loses its connection should inspect its pin list before retrying: an interrupted operation may complete during recovery.
 

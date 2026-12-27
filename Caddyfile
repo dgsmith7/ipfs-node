@@ -25,6 +25,14 @@
 		reverse_proxy app:3000
 	}
 
+	handle /tokens* {
+		reverse_proxy app:3000
+	}
+
+	handle /admin/* {
+		reverse_proxy app:3000
+	}
+
 	handle {
 		respond "Not Found" 404
 	}

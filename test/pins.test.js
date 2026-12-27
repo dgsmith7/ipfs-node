@@ -6,11 +6,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MongoClient } from "mongodb";
 import { createPinService } from "../src/pins.js";
+import { createDiskGuard } from "../src/disk-guard.js";
 import { createMutationQueue } from "../src/mutation-queue.js";
 import { createKuboClient, KuboError } from "../src/kubo.js";
 import { createApp } from "../src/app.js";
+import { adminOwnerUpdate } from "../src/config.js";
 
 const mongoUri = process.env.TEST_MONGO_URI;
+const allowDiskGuard = { async requireSpace() {} };
 
 test("mutation queue serializes operations and limits waiting requests", async () => {
   const queue = createMutationQueue(1);
@@ -49,9 +52,24 @@ test("upload, pin and remove with isolated Kubo and MongoDB", {
   });
   const users = db.collection("users");
   const pins = db.collection("pins");
-  await users.insertOne({ ownerId: "a", status: "active", capacityBytes: 10000 });
+  await users.insertMany([
+    { ownerId: "a", status: "active", capacityBytes: 10000 },
+    { ownerId: "admin", status: "active", capacityBytes: 6000 },
+  ]);
   const kubo = createKuboClient(process.env.TEST_KUBO_URL);
-  const service = createPinService({ users, pins, kubo, maxPinBytes: 10000, maxDagBlocks: 100000 });
+  const repository = await kubo.repoStat();
+  assert.ok(repository.sizeBytes >= 0);
+  assert.ok(repository.storageTargetBytes > 0);
+  let availableBlocks = 1000n;
+  const diskGuard = createDiskGuard({
+    volumePath: "volume",
+    uploadPath: "upload",
+    guestStopPercent: 85,
+    adminStopPercent: 90,
+    logger: { warn() {}, error() {} },
+    readStat: async () => ({ blocks: 1000n, bavail: availableBlocks, bsize: 4096n }),
+  });
+  const service = createPinService({ users, pins, kubo, maxPinBytes: 10000, maxDagBlocks: 100000, guestCapacityBytes: 20000, diskGuard });
   await service.initialize();
   const path = join(dir, "upload.txt");
   await writeFile(path, `isolated ipfs test ${crypto.randomUUID()}`);
@@ -111,6 +129,9 @@ test("upload, pin and remove with isolated Kubo and MongoDB", {
     const listening = app.listen(0, "127.0.0.1", () => resolve(listening));
   });
   const api = `http://127.0.0.1:${server.address().port}`;
+  const identity = await fetch(`${api}/health/node-info`);
+  assert.equal(identity.status, 200);
+  assert.match((await identity.json()).peerId, /^[a-zA-Z0-9]{32,128}$/);
   assert.equal((await fetch(`${api}/pins`)).status, 401);
   const contents = [`A-${crypto.randomUUID()}`, `B-${crypto.randomUUID()}`];
   const responses = await Promise.all(contents.map((content) => {
@@ -121,14 +142,57 @@ test("upload, pin and remove with isolated Kubo and MongoDB", {
   assert.deepEqual(responses.map((response) => response.status).sort(), [202, 413]);
   const acceptedIndex = responses.findIndex((response) => response.status === 202);
   const accepted = await responses[acceptedIndex].json();
+  assert.deepEqual(Object.keys(accepted).sort(), ["cid", "created", "name", "requestid", "status"]);
+  assert.equal(accepted.status, "pinned");
   const catUrl = new URL("/api/v0/cat", process.env.TEST_KUBO_URL);
   catUrl.searchParams.set("arg", accepted.cid);
   assert.equal(await (await fetch(catUrl, { method: "POST" })).text(), contents[acceptedIndex]);
   const list = await (await fetch(`${api}/pins`, { headers: { Authorization: "Bearer test-token" } })).json();
   assert.equal(list.count, 1);
-  assert.equal((await fetch(`${api}/pins/${accepted.requestid}`, {
+  assert.deepEqual(list.results, [accepted]);
+  assert.equal(list.next, null);
+  const inspected = await fetch(`${api}/pins/${accepted.requestid}`, { headers: { Authorization: "Bearer test-token" } });
+  assert.equal(inspected.status, 200);
+  assert.deepEqual(await inspected.json(), accepted);
+  const storageResponse = await fetch(`${api}/admin/storage`, { headers: { Authorization: "Bearer test-token" } });
+  assert.equal(storageResponse.status, 200);
+  const storage = await storageResponse.json();
+  assert.equal(storage.quotas.admin.capacityBytes, 6000);
+  assert.equal(storage.quotas.guests.usedBytes, (await users.findOne({ ownerId: "a" })).volumeBytes);
+  assert.ok(storage.repository.storageTargetBytes > 0);
+  assert.equal(storage.disks["kubo-volume"].totalBytes, 4096000);
+  availableBlocks = 150n;
+  let addCalled = false;
+  const originalAdd = kubo.add;
+  kubo.add = async (...args) => {
+    addCalled = true;
+    return originalAdd(...args);
+  };
+  const blockedForm = new FormData();
+  blockedForm.append("file", new Blob(["blocked"]), "blocked.txt");
+  assert.equal((await fetch(`${api}/pins`, {
+    method: "POST", headers: { Authorization: "Bearer test-token" }, body: blockedForm,
+  })).status, 503);
+  assert.deepEqual(await readdir(uploadDir), []);
+  assert.equal(addCalled, false);
+  assert.equal((await fetch(`${api}/pins`, {
+    method: "POST",
+    headers: { Authorization: "Bearer test-token", "Content-Type": "application/json" },
+    body: JSON.stringify({ cid: large.cid }),
+  })).status, 503);
+  const duplicateResponse = await fetch(`${api}/pins`, {
+    method: "POST",
+    headers: { Authorization: "Bearer test-token", "Content-Type": "application/json" },
+    body: JSON.stringify({ cid: accepted.cid }),
+  });
+  assert.equal(duplicateResponse.status, 202);
+  assert.equal((await duplicateResponse.json()).requestid, accepted.requestid);
+  const removed = await fetch(`${api}/pins/${accepted.requestid}`, {
     method: "DELETE", headers: { Authorization: "Bearer test-token" },
-  })).status, 202);
+  });
+  assert.equal(removed.status, 202);
+  assert.deepEqual(await removed.json(), { requestid: accepted.requestid, status: "unpinned" });
+  availableBlocks = 1000n;
   assert.deepEqual(await readdir(uploadDir), []);
   const oversizedForm = new FormData();
   oversizedForm.append("file", new Blob([new Uint8Array(129)]), "oversized.txt");
@@ -159,7 +223,19 @@ test("pin service with isolated MongoDB", { skip: !mongoUri }, async (t) => {
   });
   const users = db.collection("users");
   const pins = db.collection("pins");
+  await t.test("explicit admin capacity updates an existing account", async () => {
+    const admins = db.collection("admin_quota_test");
+    const update = (defaultCapacity, adminCapacity) => admins.findOneAndUpdate(
+      { ownerId: "admin" }, adminOwnerUpdate(defaultCapacity, adminCapacity),
+      { upsert: true, returnDocument: "after" }
+    );
+    assert.equal((await update(1000)).capacityBytes, 1000);
+    assert.equal((await update(2000)).capacityBytes, 1000);
+    assert.equal((await update(2000, 6000)).capacityBytes, 6000);
+    assert.equal((await update(2000, 5000)).capacityBytes, 5000);
+  });
   await users.insertMany([
+    { ownerId: "admin", status: "active", capacityBytes: 100 },
     { ownerId: "a", status: "active", capacityBytes: 100 },
     { ownerId: "b", status: "active", capacityBytes: 100 },
   ]);
@@ -184,8 +260,27 @@ test("pin service with isolated MongoDB", { skip: !mongoUri }, async (t) => {
       if (failRemove) { failRemove = false; throw new Error("connection lost after remove"); }
     },
   };
-  const service = createPinService({ users, pins, kubo, maxPinBytes: 100, maxDagBlocks: 100000 });
+  const service = createPinService({ users, pins, kubo, maxPinBytes: 100, maxDagBlocks: 100000, guestCapacityBytes: 200, diskGuard: allowDiskGuard });
   await service.initialize();
+
+  await t.test("new guest's configured quota is enforced", async () => {
+    const guestService = createPinService({
+      users, pins, kubo, maxPinBytes: 100, maxDagBlocks: 100000,
+      guestCapacityBytes: 200, guestAccountCapacityBytes: 50, diskGuard: allowDiskGuard,
+    });
+    const ownerId = `guest_${crypto.randomUUID()}`;
+    assert.deepEqual(await guestService.provisionGuest(ownerId), { ownerId, capacityBytes: 50 });
+    await assert.rejects(guestService.create(ownerId, "one", "too large"), { status: 413 });
+    const pin = await guestService.create(ownerId, "two", "fits");
+    await guestService.remove(ownerId, pin.requestid);
+    await users.deleteOne({ ownerId });
+  });
+
+  await t.test("storage summary rejects invalid admin capacity", async () => {
+    await users.updateOne({ ownerId: "admin" }, { $set: { capacityBytes: 0 } });
+    await assert.rejects(service.storageSummary(), /Invalid storage capacity for admin/);
+    await users.updateOne({ ownerId: "admin" }, { $set: { capacityBytes: 100 } });
+  });
 
   await t.test("quota and duplicate CIDs are safe under concurrent requests", async () => {
     const queue = createMutationQueue();
@@ -209,6 +304,40 @@ test("pin service with isolated MongoDB", { skip: !mongoUri }, async (t) => {
     assert.equal(pinned.has("one"), true);
     await service.remove("b", second.requestid);
     assert.equal(pinned.has("one"), false);
+  });
+
+  await t.test("guest budget is shared while admin capacity remains separate", async () => {
+    const restricted = createPinService({ users, pins, kubo, maxPinBytes: 100, maxDagBlocks: 100000, guestCapacityBytes: 100, diskGuard: allowDiskGuard });
+    const guest = await restricted.create("a", "one", "one");
+    const duplicate = await restricted.create("a", "one-alias", "duplicate");
+    assert.equal(duplicate.requestid, guest.requestid);
+    await assert.rejects(restricted.create("b", "two", "two"), { status: 413 });
+    await assert.rejects(restricted.create("b", "one", "shared root"), { status: 413 });
+    const admin = await restricted.create("admin", "one", "own art");
+    assert.deepEqual(await restricted.storageSummary(), {
+      admin: { usedBytes: 80, capacityBytes: 100 },
+      guests: { usedBytes: 80, capacityBytes: 100 },
+    });
+    await restricted.remove("a", guest.requestid);
+    assert.equal(pinned.has("one"), true);
+    const otherGuest = await restricted.create("b", "two", "two");
+    await restricted.remove("b", otherGuest.requestid);
+    await restricted.remove("admin", admin.requestid);
+    assert.equal(pinned.has("one"), false);
+  });
+
+  await t.test("concurrent guests cannot exceed their shared budget", async () => {
+    const restricted = createPinService({ users, pins, kubo, maxPinBytes: 100, maxDagBlocks: 100000, guestCapacityBytes: 100, diskGuard: allowDiskGuard });
+    const queue = createMutationQueue();
+    const change = async (ownerId, cid) => {
+      const release = await queue.acquire();
+      try { return await restricted.create(ownerId, cid, cid); } finally { release(); }
+    };
+    const [first, second] = await Promise.allSettled([change("a", "one"), change("b", "two")]);
+    assert.equal(first.status, "fulfilled");
+    assert.equal(second.status, "rejected");
+    assert.equal(second.reason.status, 413);
+    await restricted.remove("a", first.value.requestid);
   });
 
   await t.test("pre-existing Kubo pins are never removed", async () => {
@@ -245,7 +374,7 @@ test("pin service with isolated MongoDB", { skip: !mongoUri }, async (t) => {
       },
     };
     const recovering = createPinService({
-      users: failingUsers, pins, kubo, maxPinBytes: 100, maxDagBlocks: 100000,
+      users: failingUsers, pins, kubo, maxPinBytes: 100, maxDagBlocks: 100000, guestCapacityBytes: 100, diskGuard: allowDiskGuard,
     });
     await assert.rejects(recovering.create("a", "two", "two"), /quota update failed/);
     assert.equal((await pins.findOne({ ownerId: "a", canonicalCid: "two" })).status, "pinning");
@@ -282,7 +411,7 @@ test("pin service with isolated MongoDB", { skip: !mongoUri }, async (t) => {
       { requestId: "first", ownerId: "a", cid: "one", status: "pinned", sizeBytes: 1 },
       { requestId: "second", ownerId: "a", cid: "one-alias", status: "pinned", sizeBytes: 1 },
     ]);
-    const migration = createPinService({ users, pins: duplicates, kubo, maxPinBytes: 100, maxDagBlocks: 100000 });
+    const migration = createPinService({ users, pins: duplicates, kubo, maxPinBytes: 100, maxDagBlocks: 100000, guestCapacityBytes: 100, diskGuard: allowDiskGuard });
     await assert.rejects(migration.initialize(), /Duplicate existing pins/);
     const records = await duplicates.find({}).toArray();
     assert.equal(records.length, 2);

@@ -61,6 +61,14 @@ export function createKuboClient(baseUrl) {
   }
 
   return {
+    async peerId() {
+      const data = await rpc("id", { timeout: 5000 });
+      if (typeof data.ID !== "string" || !/^[a-zA-Z0-9]{32,128}$/.test(data.ID)) {
+        throw new KuboError("Invalid Kubo peer identity");
+      }
+      return data.ID;
+    },
+
     async add(file) {
       const form = new FormData();
       const blob = await openAsBlob(file.path, { type: file.mimetype || "application/octet-stream" });
@@ -176,6 +184,15 @@ export function createKuboClient(baseUrl) {
         query: { type: "all", quiet: "false", names: "true" },
         timeout: 30000,
       });
+    },
+
+    async repoStat() {
+      const data = await rpc("repo/stat", { query: { "size-only": "true" } });
+      if (!Number.isSafeInteger(data.RepoSize) || data.RepoSize < 0 ||
+          !Number.isSafeInteger(data.StorageMax) || data.StorageMax < 0) {
+        throw new KuboError("Invalid Kubo repository statistics");
+      }
+      return { sizeBytes: data.RepoSize, storageTargetBytes: data.StorageMax };
     },
   };
 }

@@ -17,7 +17,20 @@ function publicPin(record) {
   };
 }
 
-export function createPinService({ users, pins, kubo, maxPinBytes, maxDagBlocks }) {
+export function createPinService({
+  users, pins, kubo, maxPinBytes, maxDagBlocks, guestCapacityBytes,
+  guestAccountCapacityBytes = 250000000, diskGuard,
+}) {
+  if (!Number.isSafeInteger(guestCapacityBytes) || guestCapacityBytes <= 0) {
+    throw new Error("Invalid guest storage capacity");
+  }
+  if (!Number.isSafeInteger(guestAccountCapacityBytes) || guestAccountCapacityBytes <= 0) {
+    throw new Error("Invalid guest account capacity");
+  }
+  if (!diskGuard || typeof diskGuard.requireSpace !== "function") {
+    throw new Error("Disk safety guard is required");
+  }
+
   async function volume(ownerId) {
     const records = await pins.find({ ownerId, status: { $in: ["pinning", "pinned"] } }).toArray();
     let total = 0;
@@ -145,6 +158,45 @@ export function createPinService({ users, pins, kubo, maxPinBytes, maxDagBlocks 
     return owner;
   }
 
+  async function provisionGuest(ownerId) {
+    if (typeof ownerId !== "string" ||
+        !/^guest_[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(ownerId)) {
+      throw new PinError("Invalid guest owner ID", 400);
+    }
+    let owner;
+    try {
+      owner = await users.findOneAndUpdate({ ownerId }, {
+        $setOnInsert: {
+          ownerId, kind: "guest", status: "active", capacityBytes: guestAccountCapacityBytes,
+          volumeBytes: 0, createdAt: new Date(),
+        },
+      }, { upsert: true, returnDocument: "after" });
+    } catch (error) {
+      if (error.code !== 11000 || error.keyPattern?.ownerId !== 1) throw error;
+      owner = await users.findOne({ ownerId });
+    }
+    if (!owner || owner.kind !== "guest" || owner.status !== "active" ||
+        !Number.isSafeInteger(owner.capacityBytes) || owner.capacityBytes <= 0) {
+      throw new PinError("Guest owner cannot be provisioned", 409);
+    }
+    return { ownerId: owner.ownerId, capacityBytes: owner.capacityBytes };
+  }
+
+  async function storageSummary() {
+    const [admin, adminUsed, guestUsed] = await Promise.all([
+      users.findOne({ ownerId: "admin" }),
+      volume("admin"),
+      volume({ $ne: "admin" }),
+    ]);
+    if (!admin || !Number.isSafeInteger(admin.capacityBytes) || admin.capacityBytes <= 0) {
+      throw new Error("Invalid storage capacity for admin");
+    }
+    return {
+      admin: { usedBytes: adminUsed, capacityBytes: admin.capacityBytes },
+      guests: { usedBytes: guestUsed, capacityBytes: guestCapacityBytes },
+    };
+  }
+
   async function create(ownerId, cid, name) {
     await recover();
     const owner = await requireActiveOwner(ownerId);
@@ -152,11 +204,16 @@ export function createPinService({ users, pins, kubo, maxPinBytes, maxDagBlocks 
     const existing = await pins.findOne({ ownerId, canonicalCid });
     if (existing) return publicPin(existing);
 
+    await diskGuard.requireSpace(ownerId);
     const used = await volume(ownerId);
     if (!Number.isSafeInteger(owner.capacityBytes) || owner.capacityBytes <= 0) {
       throw new Error(`Invalid storage capacity for owner ${ownerId}`);
     }
-    const remaining = Math.max(0, owner.capacityBytes - used);
+    let remaining = Math.max(0, owner.capacityBytes - used);
+    if (ownerId !== "admin") {
+      const guestUsed = await volume({ $ne: "admin" });
+      remaining = Math.min(remaining, Math.max(0, guestCapacityBytes - guestUsed));
+    }
     const { size } = await kubo.statCid(canonicalCid, Math.min(remaining, maxPinBytes), maxDagBlocks);
     const sibling = await pins.findOne({ canonicalCid });
     const managed = sibling ? sibling.managed :
@@ -194,5 +251,8 @@ export function createPinService({ users, pins, kubo, maxPinBytes, maxDagBlocks 
     return { requestid: requestId, status: "unpinned" };
   }
 
-  return { initialize, create, remove, publicPin, requireActiveOwner };
+  return {
+    initialize, create, remove, publicPin, requireActiveOwner, provisionGuest, storageSummary,
+    diskSummary: diskGuard.storageSummary, requirePinCapacity: diskGuard.requireSpace,
+  };
 }

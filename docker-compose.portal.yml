@@ -1,0 +1,17 @@
+services:
+  caddy:
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile.portal", "--adapter", "caddyfile"]
+    environment:
+      PORTAL_DOMAIN: ${PORTAL_DOMAIN:?Set PORTAL_DOMAIN to a hostname distinct from PUBLIC_DOMAIN}
+    volumes:
+      - ./Caddyfile.portal:/etc/caddy/Caddyfile.portal:ro
+
+  portal:
+    image: ${PORTAL_IMAGE:-dgs-ipfs-portal:local}
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      API_READY_URL: http://app:3000/health/ready
+    depends_on:
+      app:
+        condition: service_started
