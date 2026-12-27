@@ -1,0 +1,7 @@
+services:
+  caddy:
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile.preview", "--adapter", "caddyfile"]
+    environment:
+      PORTAL_PREVIEW_DOMAIN: ${PORTAL_PREVIEW_DOMAIN:?Set PORTAL_PREVIEW_DOMAIN to a separate gateway hostname}
+    volumes:
+      - ./Caddyfile.preview:/etc/caddy/Caddyfile.preview:ro

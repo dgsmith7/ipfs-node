@@ -2,7 +2,7 @@
 
 A private, invitation-oriented pinning service for art on IPFS. This repository contains the Kubo node, pinning API, gateway, and deployment configuration. The separate [portal repository](https://github.com/dgsmith7/dgs-ipfs-service) contains the website and artist and administrator interfaces.
 
-**Launch status:** the local preview is not a production deployment. Portal invitation delivery is opt-in and disabled by default. Before enabling it or sending invitations, complete the production security, SMTP, origin-isolation, backup/restore, and external monitoring checks described here and in the portal README.
+**Launch guidance:** portal invitation delivery is opt-in and disabled by default. Before enabling it or sending invitations, complete the production security, SMTP, origin-isolation, backup/restore, and external monitoring checks described here and in the portal README.
 
 ## Finding your way around
 
@@ -11,8 +11,8 @@ A private, invitation-oriented pinning service for art on IPFS. This repository 
 | `src/` | API routes, configuration, Kubo client, pin accounting, and disk guards |
 | `test/` | Unit and optional isolated-service integration tests |
 | `docker-compose.yml`, `Dockerfile` | Node, API, and Caddy stack |
-| `docker-compose.portal*.yml` | Optional portal, authentication, and Zelle QR overlays |
-| `Caddyfile`, `Caddyfile.portal` | Gateway/API routing and optional separate portal origin |
+| `docker-compose.portal*.yml` | Optional portal, authentication, preview gateway, and Zelle QR overlays |
+| `Caddyfile`, `Caddyfile.portal`, `Caddyfile.preview` | API/gateway, portal, and optional preview routing |
 | `container-init.d/` | Kubo configuration and RPC authorization |
 | `deployment/` | Systemd volume guard for the Droplet |
 | `.env.example` | Non-secret API configuration template |
@@ -170,9 +170,15 @@ The node's `.env.example` lists the portal settings, including Gmail SMTP. On an
 PORTAL_DOMAIN=portal.example.com docker compose -f docker-compose.yml -f docker-compose.portal.yml config
 ```
 
-Set `PORTAL_DOMAIN` to a hostname **different from** `PUBLIC_DOMAIN`, with DNS pointing to the Droplet before enabling the overlay. The gateway, API, and health URLs remain on `PUBLIC_DOMAIN`; portal and gateway content have different browser origins. Do not enable the overlay until DNS and TLS are ready, the image is available on the host, and the backup/restore procedure has been tested. This public portal overlay does not enable administrator authentication. Separating hostnames alone does not replace CSRF and cookie protections. Compose `config` output contains interpolated secrets; do not share it.
+Set `PORTAL_DOMAIN` to a hostname **different from** `PUBLIC_DOMAIN`, with DNS pointing to the Droplet before enabling the overlay. The gateway, API, and health URLs remain on `PUBLIC_DOMAIN`; portal and gateway content have different browser origins. Before enabling the overlay, ensure DNS is ready, the image is available on the host, and the backup/restore procedure has been tested. Caddy obtains the portal certificate after the site is enabled; verify HTTPS before use. This public portal overlay does not enable administrator authentication. Separating hostnames alone does not replace CSRF and cookie protections. Compose `config` output contains interpolated secrets; do not share it.
 
-The separate `docker-compose.portal-auth.yml` overlay configures opt-in administrator authentication and guest access; it is not enabled by the public overlay and should not be deployed yet. The optional `docker-compose.portal-zelle.yml` overlay mounts a private cropped QR image read-only and publishes it on the donation page. Consult the portal README for configuration, privacy implications, and remaining launch blockers.
+The separate `docker-compose.portal-auth.yml` overlay configures opt-in administrator authentication and guest access; it is not enabled by the public overlay. The optional `docker-compose.portal-zelle.yml` overlay mounts a private cropped QR image read-only and publishes it on the donation page. Consult the portal README for configuration, privacy implications, and launch checks.
+
+### Isolated artist previews
+
+The optional `docker-compose.portal-preview.yml` overlay adds a separate HTTPS gateway for artist dashboard links. Set `PORTAL_PREVIEW_DOMAIN` to its DNS hostname and `PORTAL_PREVIEW_ORIGIN` to the corresponding `https://` origin. Also set `PORTAL_PUBLIC_API_ORIGIN` to the actual public API origin. The preview hostname must differ from both the portal and API hostnames. Point its DNS record at the Droplet before enabling the overlay, and include this overlay alongside the portal and authentication overlays on subsequent Compose commands. Retain the Zelle overlay as well if using the QR.
+
+The preview gateway accepts only `GET` and `HEAD` requests under `/ipfs/` and proxies them to the internal Kubo gateway; it does not expose Kubo RPC or the pinning API. Kubo's `Gateway.NoFetch` setting still applies. HTTPS certificates are managed by Caddy. Verify DNS, TLS, allowed content and blocked API/RPC paths after deployment. IPFS content can run scripts, and different content on the preview gateway shares an origin; only open content you trust. This separation is not a guarantee of isolation between previewed artworks.
 
 ## Pin safety and limits
 

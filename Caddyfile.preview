@@ -1,0 +1,21 @@
+import /etc/caddy/Caddyfile.portal
+
+{$PORTAL_PREVIEW_DOMAIN:preview.localhost} {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+	}
+
+	@ipfs {
+		method GET HEAD
+		path /ipfs/*
+	}
+	handle @ipfs {
+		reverse_proxy kubo:8080
+	}
+	handle {
+		respond "Not Found" 404
+	}
+}
