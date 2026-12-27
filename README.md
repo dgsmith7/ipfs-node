@@ -2,7 +2,7 @@
 
 A private, invitation-oriented pinning service for art on IPFS. This repository contains the Kubo node, pinning API, gateway, and deployment configuration. The separate [portal repository](https://github.com/dgsmith7/dgs-ipfs-service) contains the website and artist and administrator interfaces.
 
-**Launch status:** the local preview is not a production deployment. Portal invitation approval and delivery are not wired into the running server, and interrupted invitation and registration states still need an administrative resolution. Do not enable guest workflows or send invitations yet. Before deployment, complete the security, SMTP, origin-isolation, backup/restore, and external monitoring checks described here and in the portal README.
+**Launch status:** the local preview is not a production deployment. Portal invitation delivery is opt-in and disabled by default. Before enabling it or sending invitations, complete the production security, SMTP, origin-isolation, backup/restore, and external monitoring checks described here and in the portal README.
 
 ## Finding your way around
 
@@ -139,7 +139,7 @@ The API provides guest provisioning; the separate portal handles invitations and
 
 The optional portal dashboard uses a **dedicated** token with only the `guests:portal` scope, issued by an active administrator for owner `admin`. With that token and an `X-Guest-Owner: guest_UUID` header, `/account`, `/pins`, and `/tokens` act on the specified active guest; they never act on the administrator. This credential can act for **all guests**, including creating or revoking their API tokens. Keep it only on the trusted portal server, separate from the provisioning and monitoring tokens, and revoke it if compromised. It cannot itself grant administrative or portal scopes. The scope cannot be combined with other scopes at issuance. The portal must validate the logged-in guest session before selecting the owner; never accept an owner ID from the browser.
 
-Guest administration uses a separate dedicated `guests:manage` scope for reading guest usage and changing an individual guest's quota or API access state. It is issued only by an active administrator and cannot be combined with other scopes. Protect this credential: it can change access and quotas for every guest. The portal coordinates API access with its login and session state; do not change access directly through the API without also reconciling the portal. Disabling an API owner suspends its tokens without revoking them and preserves its pins; requests already in progress may complete. Changing a quota does not remove existing pins, even if usage exceeds the new limit. The functionality remains under development and is not ready for production.
+Guest administration uses a separate dedicated `guests:manage` scope for reading guest usage and changing an individual guest's quota or API access state. It is issued only by an active administrator and cannot be combined with other scopes. Protect this credential: it can change access and quotas for every guest. The portal coordinates API access with its login and session state; do not change access directly through the API without also reconciling the portal. Disabling an API owner suspends its tokens without revoking them and preserves its pins; requests already in progress may complete. Changing a quota does not remove existing pins, even if usage exceeds the new limit. Verify the complete workflow and its credentials before production use.
 
 For private storage monitoring, `GET /admin/storage` requires an active owner and an admin-scoped or `admin:storage:read` bearer token. It returns admin and combined guest logical quota usage, Kubo's reported repository size and storage target, and Kubo-volume and upload-filesystem capacity:
 
@@ -163,6 +163,8 @@ The public gateway is configured with `Gateway.NoFetch=true`, so it does not ret
 ### Optional portal
 
 The [portal repository](https://github.com/dgsmith7/dgs-ipfs-service) contains the public pages, artist dashboard, administrator interface, and image build instructions. It is not included in the default Compose stack. The public-only overlay routes a separate hostname to the portal image:
+
+The node's `.env.example` lists the portal settings, including Gmail SMTP. On an existing deployment, add the needed settings to the protected `.env` rather than replacing it or changing existing credentials. Generate and back up a separate `PORTAL_AUTH_KEY`; create the scoped portal API tokens individually after the updated API is available. The administrator password and authenticator are set during interactive enrollment, not in `.env`. Keep guest and delivery flags disabled until the launch checks are complete. For Gmail, use an app password and verify actual sending before enabling invitations.
 
 ```sh
 PORTAL_DOMAIN=portal.example.com docker compose -f docker-compose.yml -f docker-compose.portal.yml config
