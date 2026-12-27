@@ -29,6 +29,10 @@
 		reverse_proxy app:3000
 	}
 
+	handle /account {
+		reverse_proxy app:3000
+	}
+
 	handle /admin/* {
 		reverse_proxy app:3000
 	}

@@ -1,0 +1,11 @@
+services:
+  portal:
+    environment:
+      PORTAL_DONATION_ZELLE_QR_ENABLED: "true"
+    volumes:
+      - type: bind
+        source: ${PORTAL_DONATION_ZELLE_QR_FILE:?Set PORTAL_DONATION_ZELLE_QR_FILE to the cropped PNG on the host}
+        target: /app/private/zelle-qr.png
+        read_only: true
+        bind:
+          create_host_path: false

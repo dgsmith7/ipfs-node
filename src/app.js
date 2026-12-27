@@ -6,7 +6,7 @@ import helmet from "helmet";
 import { ObjectId } from "mongodb";
 import multer from "multer";
 import { KuboError } from "./kubo.js";
-import { PinError } from "./pins.js";
+import { isGuestOwnerId, PinError } from "./pins.js";
 import { createMutationQueue } from "./mutation-queue.js";
 
 export async function createApp({ mongo, mongoDbName, apiTokens, pins, kubo, pinService, maxUploadBytes, logger, tokenHash, uploadDir }) {
@@ -38,6 +38,19 @@ export async function createApp({ mongo, mongoDbName, apiTokens, pins, kubo, pin
       if (!token) return res.status(401).json({ error: "Invalid API token" });
       req.ownerId = token.ownerId;
       req.scopes = token.scopes ?? [];
+      await pinService.requireActiveOwner(token.ownerId);
+      const guestOwner = req.get("X-Guest-Owner");
+      if (guestOwner !== undefined) {
+        if (token.ownerId !== "admin" || !Array.isArray(token.scopes) ||
+            token.scopes.length !== 1 || token.scopes[0] !== "guests:portal") {
+          return res.status(403).json({ error: "Guest portal access required" });
+        }
+        if (!isGuestOwnerId(guestOwner)) return res.status(400).json({ error: "Invalid guest owner ID" });
+        const owner = await pinService.requireActiveOwner(guestOwner);
+        if (owner.kind !== "guest") return res.status(403).json({ error: "Guest portal access required" });
+        req.ownerId = guestOwner;
+        req.scopes = ["pins:read", "pins:write", "tokens:manage"];
+      }
       await apiTokens.updateOne({ _id: token._id }, { $set: { lastUsedAt: new Date() } });
       next();
     } catch (error) {
@@ -102,6 +115,11 @@ export async function createApp({ mongo, mongoDbName, apiTokens, pins, kubo, pin
       res.status(503).json({ status: "not-ready" });
     }
   });
+
+  app.get("/account", (_req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    next();
+  }, authenticate, requireRead, async (req, res) => res.json(await pinService.accountSummary(req.ownerId)));
 
   app.use("/pins", authenticate);
 
@@ -172,6 +190,7 @@ export async function createApp({ mongo, mongoDbName, apiTokens, pins, kubo, pin
     const release = await mutationQueue.acquire();
     try {
       if (res.destroyed) return;
+      await pinService.requireActiveOwner(req.ownerId);
       const result = await pinService.remove(req.ownerId, req.params.requestId);
       res.status(202).json(result);
     } finally {
@@ -203,7 +222,7 @@ export async function createApp({ mongo, mongoDbName, apiTokens, pins, kubo, pin
   app.post("/tokens", async (req, res) => {
     await pinService.requireActiveOwner(req.ownerId);
     const { name, scopes } = req.body ?? {};
-    const allowedScopes = ["pins:read", "pins:write", "tokens:manage", "admin:storage:read", "guests:provision"];
+    const allowedScopes = ["pins:read", "pins:write", "tokens:manage", "admin:storage:read", "guests:provision", "guests:portal", "guests:manage"];
     if (typeof name !== "string" || !name.trim() || name.trim().length > 100) {
       return res.status(400).json({ error: "Token name must be between 1 and 100 characters" });
     }
@@ -221,6 +240,14 @@ export async function createApp({ mongo, mongoDbName, apiTokens, pins, kubo, pin
     }
     if (scopes.includes("guests:provision") && (req.ownerId !== "admin" || !req.scopes.includes("admin"))) {
       return res.status(403).json({ error: "Only the administrator can grant guest provisioning access" });
+    }
+    if (scopes.includes("guests:portal") &&
+        (req.ownerId !== "admin" || !req.scopes.includes("admin") || scopes.length !== 1)) {
+      return res.status(403).json({ error: "Guest portal access requires a dedicated administrator-issued token" });
+    }
+    if (scopes.includes("guests:manage") &&
+        (req.ownerId !== "admin" || !req.scopes.includes("admin") || scopes.length !== 1)) {
+      return res.status(403).json({ error: "Guest management requires a dedicated administrator-issued token" });
     }
     const rawToken = crypto.randomBytes(32).toString("base64url");
     const record = {
@@ -246,7 +273,7 @@ export async function createApp({ mongo, mongoDbName, apiTokens, pins, kubo, pin
     res.status(204).end();
   });
 
-  app.get("/admin/storage", (_req, res, next) => {
+  const requireMonitoring = [(_req, res, next) => {
     res.set("Cache-Control", "no-store");
     next();
   }, authenticate, async (req, res, next) => {
@@ -255,11 +282,18 @@ export async function createApp({ mongo, mongoDbName, apiTokens, pins, kubo, pin
     }
     await pinService.requireActiveOwner(req.ownerId);
     next();
-  }, async (_req, res) => {
+  }];
+
+  app.get("/admin/storage", requireMonitoring, async (_req, res) => {
     const [quotas, repository, disks] = await Promise.all([
       pinService.storageSummary(), kubo.repoStat(), pinService.diskSummary(),
     ]);
     res.json({ quotas, repository, disks });
+  });
+
+  app.get("/admin/node", requireMonitoring, async (_req, res) => {
+    const [node, pins] = await Promise.all([kubo.nodeStats(), pinService.healthSummary()]);
+    res.json({ node, pins });
   });
 
   app.put("/admin/guests/:ownerId", (_req, res, next) => {
@@ -275,6 +309,43 @@ export async function createApp({ mongo, mongoDbName, apiTokens, pins, kubo, pin
       return res.status(400).json({ error: "Guest provisioning does not accept request fields" });
     }
     return res.json(await pinService.provisionGuest(req.params.ownerId));
+  });
+
+  app.use("/admin/guest-management", (_req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    next();
+  }, authenticate, (req, res, next) => {
+    if (req.ownerId !== "admin" || (!req.scopes.includes("admin") &&
+        !(req.scopes.length === 1 && req.scopes[0] === "guests:manage"))) {
+      return res.status(403).json({ error: "Guest management access required" });
+    }
+    next();
+  });
+  app.get("/admin/guest-management/:ownerId", async (req, res) =>
+    res.json(await pinService.guestSummary(req.params.ownerId)));
+  app.put("/admin/guest-management/:ownerId/access", async (req, res) => {
+    const value = req.body;
+    if (!value || typeof value !== "object" || Array.isArray(value) ||
+        Object.keys(value).length !== 2 || !Object.hasOwn(value, "status") || !Object.hasOwn(value, "revision")) {
+      return res.status(400).json({ error: "Invalid guest access update" });
+    }
+    const release = await mutationQueue.acquire();
+    try {
+      if (res.destroyed) return;
+      return res.json(await pinService.setGuestAccess(req.params.ownerId, value.status, value.revision));
+    } finally { release(); }
+  });
+  app.put("/admin/guest-management/:ownerId/quota", async (req, res) => {
+    const value = req.body;
+    if (!value || typeof value !== "object" || Array.isArray(value) ||
+        Object.keys(value).length !== 2 || !Object.hasOwn(value, "expectedBytes") || !Object.hasOwn(value, "capacityBytes")) {
+      return res.status(400).json({ error: "Invalid guest quota update" });
+    }
+    const release = await mutationQueue.acquire();
+    try {
+      if (res.destroyed) return;
+      return res.json(await pinService.setGuestCapacity(req.params.ownerId, value.expectedBytes, value.capacityBytes));
+    } finally { release(); }
   });
 
   app.use("/admin", (_req, res, next) => {

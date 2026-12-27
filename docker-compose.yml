@@ -30,6 +30,7 @@ services:
       MONGO_REPLICA_SET: ${MONGO_REPLICA_SET:-}
       MONGO_DB: ${MONGO_DB:-dgsc-ipfs}
       KUBO_RPC_URL: http://kubo:5001
+      KUBO_RPC_TOKEN: ${KUBO_RPC_TOKEN:?Set KUBO_RPC_TOKEN to a separate 43-character base64url secret}
       INITIAL_API_TOKEN: ${INITIAL_API_TOKEN}
       DEFAULT_CAPACITY_BYTES: ${DEFAULT_CAPACITY_BYTES:-1000000000}
       ADMIN_CAPACITY_BYTES: ${ADMIN_CAPACITY_BYTES:-}
@@ -73,12 +74,19 @@ services:
       IPFS_PROFILE: server
       GOMAXPROCS: "2"
       GOMEMLIMIT: "2500MiB"
+      KUBO_RPC_TOKEN: ${KUBO_RPC_TOKEN:?Set KUBO_RPC_TOKEN to a separate 43-character base64url secret}
     volumes:
       - /mnt/dgsc_ipfs:/data/ipfs
       - ./container-init.d:/container-init.d:ro
     ports:
       - "4001:4001"
       - "4001:4001/udp"
+    healthcheck:
+      test: ["CMD-SHELL", "ipfs --api=/ip4/127.0.0.1/tcp/5001 --api-auth \"bearer:$$KUBO_RPC_TOKEN\" diag healthy > /dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
 
 volumes:
   caddy_data:

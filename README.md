@@ -1,6 +1,23 @@
-# DGS IPFS Pinning Service
+# Smitty's IPFS node and pinning API
 
-A containerized Kubo IPFS pinning service with a controlled HTTPS API, MongoDB quota tracking, and a public NoFetch gateway.
+A private, invitation-oriented pinning service for art on IPFS. This repository contains the Kubo node, pinning API, gateway, and deployment configuration. The separate [portal repository](https://github.com/dgsmith7/dgs-ipfs-service) contains the website and artist and administrator interfaces.
+
+**Launch status:** the local preview is not a production deployment. Portal invitation approval and delivery are not wired into the running server, and interrupted invitation and registration states still need an administrative resolution. Do not enable guest workflows or send invitations yet. Before deployment, complete the security, SMTP, origin-isolation, backup/restore, and external monitoring checks described here and in the portal README.
+
+## Finding your way around
+
+| Path | Purpose |
+| --- | --- |
+| `src/` | API routes, configuration, Kubo client, pin accounting, and disk guards |
+| `test/` | Unit and optional isolated-service integration tests |
+| `docker-compose.yml`, `Dockerfile` | Node, API, and Caddy stack |
+| `docker-compose.portal*.yml` | Optional portal, authentication, and Zelle QR overlays |
+| `Caddyfile`, `Caddyfile.portal` | Gateway/API routing and optional separate portal origin |
+| `container-init.d/` | Kubo configuration and RPC authorization |
+| `deployment/` | Systemd volume guard for the Droplet |
+| `.env.example` | Non-secret API configuration template |
+
+This README covers [setup](#base-stack-setup), [API access](#api-tokens), [portal integration](#optional-portal), [storage safety](#pin-safety-and-limits), [monitoring](#monitoring), [backups](#backups), and [development](#development).
 
 ## Services
 
@@ -18,7 +35,9 @@ Ports `5001` and `8080` are internal to Docker. The public Droplet exposes only:
 - TCP 4001 for Kubo
 - UDP 4001 for Kubo QUIC
 
-## Quick start
+## Base stack setup
+
+These steps describe the node and API stack, not a complete portal launch. For an existing node, follow [Upgrading an existing deployment](#upgrading-an-existing-deployment) first. Never reformat or replace the existing Kubo volume.
 
 1. Copy the environment template:
 
@@ -26,7 +45,13 @@ Ports `5001` and `8080` are internal to Docker. The public Droplet exposes only:
    cp .env.example .env
    ```
 
-2. Set `PUBLIC_DOMAIN` to the service hostname and `INITIAL_API_TOKEN` to a random secret generated separately. Configure MongoDB with the individual values from the DigitalOcean cluster's connection details:
+2. Set `PUBLIC_DOMAIN` to the service hostname and `INITIAL_API_TOKEN` to a random secret generated separately. Also set `KUBO_RPC_TOKEN` to a different random 43-character base64url secret. For example, generate the latter privately with:
+
+   ```sh
+   openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n'
+   ```
+
+   Configure MongoDB with the individual values from the DigitalOcean cluster's connection details:
 
    - `MONGO_HOST`: cluster hostname only; do not include `mongodb+srv://`, credentials, a port, or a path. Choose the private/VPC hostname only if the Droplet is in the same VPC; otherwise use the public hostname.
    - `MONGO_USERNAME` and `MONGO_PASSWORD`: the restricted database user's exact credentials. Enter the password as-is; do not URL-encode it. In `.env`, keep it single-quoted so characters such as `$` are not interpreted by Compose.
@@ -35,11 +60,9 @@ Ports `5001` and `8080` are internal to Docker. The public Droplet exposes only:
 
    The app uses MongoDB SRV discovery and requires TLS. It supplies authentication settings as driver options, so credentials are not part of a connection URI. The driver discovers the replica set from SRV/DNS and the cluster handshake; `MONGO_REPLICA_SET` is optional if you want to specify it explicitly. No port is needed because SRV DNS provides the cluster's node addresses and ports.
 
-   ```sh
-   openssl rand -base64 48
-   ```
-
    Keep `.env` secret and do not commit it.
+
+   Kubo uses its own RPC authorization with a limited-path service token. The init script replaces Kubo's `API.Authorizations` with the service entry on every startup: inspect and reconcile any existing entries before upgrading. The token is also written into the Kubo repository configuration and its backups; protect the volume and backups as secrets. Kubo's version endpoint is always accessible, and its metrics endpoint is internal but is not protected by these RPC rules. Continue to restrict Docker/host access and never publish port 5001. Rotate the secret in the protected environment and recreate Kubo and the app together. Host or Docker administrators can still reach or change the configuration. Validate access from outside the deployed Droplet before relying on these protections.
 
 3. Prepare the separate disk-monitor directory as described in [Disk capacity safeguards](#disk-capacity-safeguards). The app cannot start without it.
 
@@ -52,7 +75,7 @@ Ports `5001` and `8080` are internal to Docker. The public Droplet exposes only:
    docker compose logs -f
    ```
 
-6. Use the bearer token for all pin operations:
+6. Use the bearer token for all pin operations. The examples below assume `INITIAL_API_TOKEN` has been securely set in your shell; Compose reading `.env` does not export it to your shell.
 
    ```sh
    curl -H "Authorization: Bearer $INITIAL_API_TOKEN" \
@@ -104,13 +127,19 @@ curl -X DELETE -H "Authorization: Bearer $INITIAL_API_TOKEN" \
   https://pin.example.com/tokens/TOKEN_ID
 ```
 
-`pins:read` permits listing and inspecting pins; `pins:write` permits creating and removing pins and, for compatibility, also permits reading them. `tokens:manage` permits managing the owner's non-admin tokens and delegating only scopes the calling token has. It is powerful: a compromised management token could create additional tokens or revoke existing non-admin tokens. `admin:storage:read` permits only the private storage summary; only an admin-scoped token can grant it. Admin-scoped tokens cannot be created through this endpoint or revoked by a non-admin token. Tokens cannot manage another owner's tokens. The list includes revoked tokens and returns up to 100 per page in descending token ID order. When `next` is not null, request `/tokens?before=NEXT` using that value to retrieve the next page.
+`pins:read` permits listing and inspecting pins; `pins:write` permits creating and removing pins and, for compatibility, also permits reading them. `tokens:manage` permits managing the owner's non-admin tokens and delegating only scopes the calling token has. It is powerful: a compromised management token could create additional tokens or revoke existing non-admin tokens. `admin:storage:read` permits only the private storage and node monitoring summaries; only an admin-scoped token can grant it. Admin-scoped tokens cannot be created through this endpoint or revoked by a non-admin token. Tokens cannot manage another owner's tokens. The list includes revoked tokens and returns up to 100 per page in descending token ID order. When `next` is not null, request `/tokens?before=NEXT` using that value to retrieve the next page.
 
-The initial admin token remains a bootstrap credential; store it securely and use a narrower token for applications. Revoking the initial admin token without another admin credential requires database intervention to regain admin access. Guest browser accounts, registration, and a token-management dashboard are not implemented yet.
+The initial admin token remains a bootstrap credential; store it securely and use a narrower token for applications. It is inserted only when its database record does not already exist. Changing `INITIAL_API_TOKEN` in the environment does **not** rotate an existing token. Revoking the initial admin token without another admin credential requires database intervention to regain admin access.
 
-The API has a foundation for guest provisioning, but it does not yet issue invitations or let guests register. Only an active `admin` owner using an admin-scoped token can grant the `guests:provision` scope. A token with that scope can create guest owners, so keep it server-side, protect it as a secret, and revoke it if compromised; it cannot manage tokens or pins by itself. Do not configure or send invitations until the redemption workflow is implemented.
+The API provides guest provisioning; the separate portal handles invitations and registration. Only an active `admin` owner using an admin-scoped token can grant the `guests:provision` scope. A token with that scope can create guest owners, so keep it server-side, protect it as a secret, and revoke it if compromised; it cannot manage tokens or pins by itself. Do not configure production provisioning or send invitations until the full workflow is ready for launch.
 
 `PUT /admin/guests/guest_UUID` requires that scoped token or the active `admin` owner's admin-scoped token. `UUID` must be a lowercase version-4 UUID; the caller must generate and persist it securely before the first attempt and reuse it for retries. Send no request fields. The response is `{"ownerId":"guest_UUID","capacityBytes":250000000}` (using the stored quota). Repeating the request leaves an existing active provisioned guest unchanged; a disabled or incompatible owner returns HTTP 409 and is never reactivated or overwritten. A successful response alone does not create portal credentials or access tokens.
+
+`GET /account` requires pin-read access and returns the active owner's `usedBytes` and `capacityBytes`. The quota is logical usage and does not guarantee that the shared guest budget or physical disk has room.
+
+The optional portal dashboard uses a **dedicated** token with only the `guests:portal` scope, issued by an active administrator for owner `admin`. With that token and an `X-Guest-Owner: guest_UUID` header, `/account`, `/pins`, and `/tokens` act on the specified active guest; they never act on the administrator. This credential can act for **all guests**, including creating or revoking their API tokens. Keep it only on the trusted portal server, separate from the provisioning and monitoring tokens, and revoke it if compromised. It cannot itself grant administrative or portal scopes. The scope cannot be combined with other scopes at issuance. The portal must validate the logged-in guest session before selecting the owner; never accept an owner ID from the browser.
+
+Guest administration uses a separate dedicated `guests:manage` scope for reading guest usage and changing an individual guest's quota or API access state. It is issued only by an active administrator and cannot be combined with other scopes. Protect this credential: it can change access and quotas for every guest. The portal coordinates API access with its login and session state; do not change access directly through the API without also reconciling the portal. Disabling an API owner suspends its tokens without revoking them and preserves its pins; requests already in progress may complete. Changing a quota does not remove existing pins, even if usage exceeds the new limit. The functionality remains under development and is not ready for production.
 
 For private storage monitoring, `GET /admin/storage` requires an active owner and an admin-scoped or `admin:storage:read` bearer token. It returns admin and combined guest logical quota usage, Kubo's reported repository size and storage target, and Kubo-volume and upload-filesystem capacity:
 
@@ -119,6 +148,8 @@ curl -H "Authorization: Bearer $INITIAL_API_TOKEN" https://pin.example.com/admin
 ```
 
 These are point-in-time figures and can change during pin operations. The repository size and target are not filesystem usage or a hard disk limit. Filesystem usage uses the same available-block basis as the disk safeguards; it includes blocks reserved by the filesystem and may differ from `df`. Continue using independent disk alerts; the dashboard is not an alerting system.
+
+`GET /admin/node` uses the same monitoring scope and returns Kubo's peer count, bandwidth, process start time and version, plus pin record status and a comparison with recursive Kubo roots. Shared roots are compared once. An unmatched Kubo root can be a legitimate pre-existing or built-in pin, not necessarily a problem; never remove one based on the count. The comparison is not an atomic snapshot and does not check every block. Pending operations record a failed-attempt marker until successful recovery; this is not a history of all failures, and failures before a pin intent exists are not counted. Peer count and provider discovery do not measure independently retained copies.
 
 Public gateway URLs:
 
@@ -129,17 +160,17 @@ https://pin.example.com/ipns/<NAME>
 
 The public gateway is configured with `Gateway.NoFetch=true`, so it does not retrieve arbitrary content from other nodes.
 
-### Optional public portal
+### Optional portal
 
-The separate `dgs-ipfs-service` repository contains a new read-only portal and instructions to build the `dgs-ipfs-portal:local` image. It is not included in the default Compose stack. After the image is built on the Docker host, an optional overlay routes a separate hostname to it:
+The [portal repository](https://github.com/dgsmith7/dgs-ipfs-service) contains the public pages, artist dashboard, administrator interface, and image build instructions. It is not included in the default Compose stack. The public-only overlay routes a separate hostname to the portal image:
 
 ```sh
-PORTAL_DOMAIN=pin.example.com docker compose -f docker-compose.yml -f docker-compose.portal.yml config
+PORTAL_DOMAIN=portal.example.com docker compose -f docker-compose.yml -f docker-compose.portal.yml config
 ```
 
-Set `PORTAL_DOMAIN` to a hostname **different from** `PUBLIC_DOMAIN`, with DNS pointing to the Droplet before enabling the overlay. The original gateway, API, and health URLs remain on `PUBLIC_DOMAIN`; portal and gateway content have different browser origins. Do not enable the overlay until DNS and TLS are ready, the image is available on the host, and the backup/restore procedure has been tested. This public portal overlay does not enable administrator authentication. Separating hostnames alone does not replace CSRF and cookie protections.
+Set `PORTAL_DOMAIN` to a hostname **different from** `PUBLIC_DOMAIN`, with DNS pointing to the Droplet before enabling the overlay. The gateway, API, and health URLs remain on `PUBLIC_DOMAIN`; portal and gateway content have different browser origins. Do not enable the overlay until DNS and TLS are ready, the image is available on the host, and the backup/restore procedure has been tested. This public portal overlay does not enable administrator authentication. Separating hostnames alone does not replace CSRF and cookie protections. Compose `config` output contains interpolated secrets; do not share it.
 
-An additional `docker-compose.portal-auth.yml` overlay is being developed for opt-in administrator authentication and a read-only dashboard. It is not enabled by the public portal overlay and should not be deployed yet; consult the portal repository's setup and limitations before using it. The invitation workflow and administrative management actions are not yet implemented.
+The separate `docker-compose.portal-auth.yml` overlay configures opt-in administrator authentication and guest access; it is not enabled by the public overlay and should not be deployed yet. The optional `docker-compose.portal-zelle.yml` overlay mounts a private cropped QR image read-only and publishes it on the donation page. Consult the portal README for configuration, privacy implications, and remaining launch blockers.
 
 ## Pin safety and limits
 
@@ -232,7 +263,7 @@ DigitalOcean's Uptime pricing includes 672 check-hours of credit each month; che
 
 ## Backups
 
-Back up the Kubo volume, which contains the blocks and peer identity. Back up the managed MongoDB data using DigitalOcean's database backup/restore options or a database export; it contains pin ownership and API token metadata.
+Back up the Kubo volume, which contains blocks, peer identity, configuration, and the Kubo RPC credential. Back up the pinning and portal MongoDB databases using DigitalOcean's backup/restore options or a database export; they contain ownership, account, and token metadata. Separately protect the portal authentication key and other credentials needed for recovery. Test restoring both databases and the Kubo volume before deployment; a volume snapshot and offline block check are not a MongoDB restore test. Keep an independent copy of the art: one pinned node is not a backup or proof of permanent availability.
 
 For a filesystem archive, stop Kubo while copying the repository:
 
@@ -249,17 +280,18 @@ Also consider taking a DigitalOcean Volume snapshot and testing restore procedur
 - Never expose Kubo port `5001`.
 - Never commit `.env`.
 - Store `INITIAL_API_TOKEN` and the MongoDB username/password as secrets on DigitalOcean.
-- Use one strong random token until API users and scoped token creation are implemented.
+- Use separate, least-privilege API tokens for applications and portal services; keep them server-side.
 - Restrict the Droplet firewall to 22, 80, 443, 4001/tcp, and 4001/udp where SSH access is permitted.
 - Recreate the stack without changing or reformatting the mounted `/mnt/dgsc_ipfs` volume to preserve Kubo identity and content.
 
 ## Development
 
+Requires Node.js 22 or newer and npm. From this repository:
+
 ```sh
-npm install
+npm ci
 npm test
 docker compose config
 ```
 
-The MongoDB integration tests in `test/pins.test.js` run when `TEST_MONGO_URI` points to an isolated local test service; the Kubo integration test also requires `TEST_KUBO_URL`. They create and delete temporary test databases and pins; never point them at production services.
-# ipfs-node
+The MongoDB integration tests run when `TEST_MONGO_URI` points to an isolated local test service; the Kubo integration test also requires `TEST_KUBO_URL`. They create and delete temporary test databases and pins; never point them at production services. Tests that require these services are skipped when not configured. Compose configuration requires the relevant environment variables and can print secrets.

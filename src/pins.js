@@ -7,6 +7,11 @@ export class PinError extends Error {
   }
 }
 
+export function isGuestOwnerId(value) {
+  return typeof value === "string" &&
+    /^guest_[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
+}
+
 function publicPin(record) {
   return {
     requestid: record.requestId,
@@ -50,27 +55,47 @@ export function createPinService({
     if (result.matchedCount !== 1) throw new Error(`Missing owner for pin records: ${ownerId}`);
   }
 
+  async function trackFailure(record, operation) {
+    try {
+      await operation();
+    } catch (error) {
+      try {
+        await pins.updateOne(
+          { _id: record._id, status: record.status },
+          { $set: { lastFailureAt: new Date() } },
+        );
+      } catch (trackingError) {
+        throw new AggregateError([error, trackingError], "Pin operation and failure tracking failed");
+      }
+      throw error;
+    }
+  }
+
   async function completePin(record) {
-    if (!await kubo.isPinned(record.canonicalCid)) await kubo.pinAdd(record.canonicalCid);
-    await updateVolume(record.ownerId);
-    const result = await pins.updateOne(
-      { _id: record._id, status: "pinning" },
-      { $set: { status: "pinned", updatedAt: new Date() } }
-    );
-    if (result.matchedCount !== 1) throw new Error(`Could not finalize pin ${record.requestId}`);
+    return trackFailure(record, async () => {
+      if (!await kubo.isPinned(record.canonicalCid)) await kubo.pinAdd(record.canonicalCid);
+      await updateVolume(record.ownerId);
+      const result = await pins.updateOne(
+        { _id: record._id, status: "pinning" },
+        { $set: { status: "pinned", updatedAt: new Date() }, $unset: { lastFailureAt: "" } }
+      );
+      if (result.matchedCount !== 1) throw new Error(`Could not finalize pin ${record.requestId}`);
+    });
   }
 
   async function completeDelete(record) {
-    const remaining = await pins.countDocuments({
-      canonicalCid: record.canonicalCid,
-      status: { $in: ["pinning", "pinned"] },
+    return trackFailure(record, async () => {
+      const remaining = await pins.countDocuments({
+        canonicalCid: record.canonicalCid,
+        status: { $in: ["pinning", "pinned"] },
+      });
+      if (remaining === 0 && record.managed && await kubo.isPinned(record.canonicalCid)) {
+        await kubo.pinRemove(record.canonicalCid);
+      }
+      await updateVolume(record.ownerId);
+      const result = await pins.deleteOne({ _id: record._id, status: "deleting" });
+      if (result.deletedCount !== 1) throw new Error(`Could not finalize deletion ${record.requestId}`);
     });
-    if (remaining === 0 && record.managed && await kubo.isPinned(record.canonicalCid)) {
-      await kubo.pinRemove(record.canonicalCid);
-    }
-    await updateVolume(record.ownerId);
-    const result = await pins.deleteOne({ _id: record._id, status: "deleting" });
-    if (result.deletedCount !== 1) throw new Error(`Could not finalize deletion ${record.requestId}`);
   }
 
   async function recover() {
@@ -159,8 +184,7 @@ export function createPinService({
   }
 
   async function provisionGuest(ownerId) {
-    if (typeof ownerId !== "string" ||
-        !/^guest_[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(ownerId)) {
+    if (!isGuestOwnerId(ownerId)) {
       throw new PinError("Invalid guest owner ID", 400);
     }
     let owner;
@@ -182,6 +206,65 @@ export function createPinService({
     return { ownerId: owner.ownerId, capacityBytes: owner.capacityBytes };
   }
 
+  async function accountSummary(ownerId) {
+    const owner = await requireActiveOwner(ownerId);
+    if (!Number.isSafeInteger(owner.capacityBytes) || owner.capacityBytes <= 0) {
+      throw new Error(`Invalid storage capacity for owner ${ownerId}`);
+    }
+    return { usedBytes: await volume(ownerId), capacityBytes: owner.capacityBytes };
+  }
+
+  async function guestSummary(ownerId) {
+    if (!isGuestOwnerId(ownerId)) throw new PinError("Invalid guest owner ID", 400);
+    const owner = await users.findOne({ ownerId, kind: "guest" });
+    if (!owner) throw new PinError("Guest owner not found", 404);
+    const accessRevision = owner.accessRevision ?? 0;
+    if (!["active", "disabled"].includes(owner.status) ||
+        !Number.isSafeInteger(accessRevision) || accessRevision < 0 ||
+        !Number.isSafeInteger(owner.capacityBytes) || owner.capacityBytes <= 0) {
+      throw new Error(`Invalid guest owner ${ownerId}`);
+    }
+    return {
+      ownerId, status: owner.status, accessRevision,
+      capacityBytes: owner.capacityBytes, usedBytes: await volume(ownerId),
+    };
+  }
+
+  async function setGuestAccess(ownerId, status, revision) {
+    if (!isGuestOwnerId(ownerId) || !["active", "disabled"].includes(status) ||
+        !Number.isSafeInteger(revision) || revision <= 0) {
+      throw new PinError("Invalid guest access update", 400);
+    }
+    const updated = await users.findOneAndUpdate({
+      ownerId, kind: "guest",
+      $or: [{ accessRevision: { $exists: false } }, { accessRevision: { $lt: revision } }],
+    }, { $set: { status, accessRevision: revision, updatedAt: new Date() } }, { returnDocument: "after" });
+    if (!updated) {
+      const current = await guestSummary(ownerId);
+      if (current.accessRevision !== revision || current.status !== status) {
+        throw new PinError("Guest access update conflicts with a newer change", 409);
+      }
+    }
+    return guestSummary(ownerId);
+  }
+
+  async function setGuestCapacity(ownerId, expectedBytes, capacityBytes) {
+    if (!isGuestOwnerId(ownerId) || !Number.isSafeInteger(expectedBytes) || expectedBytes <= 0 ||
+        !Number.isSafeInteger(capacityBytes) || capacityBytes <= 0) {
+      throw new PinError("Invalid guest quota update", 400);
+    }
+    const updated = await users.findOneAndUpdate(
+      { ownerId, kind: "guest", capacityBytes: expectedBytes },
+      { $set: { capacityBytes, updatedAt: new Date() } },
+      { returnDocument: "after" },
+    );
+    if (!updated) {
+      const current = await guestSummary(ownerId);
+      if (current.capacityBytes !== capacityBytes) throw new PinError("Guest quota changed; refresh and retry", 409);
+    }
+    return guestSummary(ownerId);
+  }
+
   async function storageSummary() {
     const [admin, adminUsed, guestUsed] = await Promise.all([
       users.findOne({ ownerId: "admin" }),
@@ -195,6 +278,30 @@ export function createPinService({
       admin: { usedBytes: adminUsed, capacityBytes: admin.capacityBytes },
       guests: { usedBytes: guestUsed, capacityBytes: guestCapacityBytes },
     };
+  }
+
+  async function healthSummary() {
+    const [records, roots] = await Promise.all([
+      pins.find({}, { projection: { canonicalCid: 1, status: 1, lastFailureAt: 1 } }).toArray(),
+      kubo.recursivePinRoots(),
+    ]);
+    const knownRoots = new Set();
+    const expectedRoots = new Set();
+    const summary = { pinned: 0, pinning: 0, deleting: 0, failedPending: 0, missingRoots: 0, extraRoots: 0 };
+    for (const record of records) {
+      if (typeof record.canonicalCid !== "string" || !record.canonicalCid ||
+          !["pinned", "pinning", "deleting"].includes(record.status)) {
+        throw new Error("Invalid pin record in health summary");
+      }
+      knownRoots.add(record.canonicalCid);
+      summary[record.status]++;
+      if (record.status === "pinned") expectedRoots.add(record.canonicalCid);
+      else if (record.lastFailureAt) summary.failedPending++;
+    }
+    const actualRoots = new Set(roots);
+    summary.missingRoots = [...expectedRoots].filter((cid) => !actualRoots.has(cid)).length;
+    summary.extraRoots = [...actualRoots].filter((cid) => !knownRoots.has(cid)).length;
+    return summary;
   }
 
   async function create(ownerId, cid, name) {
@@ -247,12 +354,14 @@ export function createPinService({
       { $set: { status: "deleting", updatedAt: new Date() } }
     );
     if (result.matchedCount !== 1) throw new Error(`Could not mark pin ${requestId} for deletion`);
+    record.status = "deleting";
     await completeDelete(record);
     return { requestid: requestId, status: "unpinned" };
   }
 
   return {
-    initialize, create, remove, publicPin, requireActiveOwner, provisionGuest, storageSummary,
+    initialize, create, remove, publicPin, requireActiveOwner, provisionGuest, accountSummary, storageSummary,
+    guestSummary, setGuestAccess, setGuestCapacity, healthSummary,
     diskSummary: diskGuard.storageSummary, requirePinCapacity: diskGuard.requireSpace,
   };
 }

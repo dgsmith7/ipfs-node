@@ -56,10 +56,23 @@ test("upload, pin and remove with isolated Kubo and MongoDB", {
     { ownerId: "a", status: "active", capacityBytes: 10000 },
     { ownerId: "admin", status: "active", capacityBytes: 6000 },
   ]);
-  const kubo = createKuboClient(process.env.TEST_KUBO_URL);
+  const kuboToken = process.env.TEST_KUBO_TOKEN;
+  const rpcHeaders = kuboToken ? { Authorization: `Bearer ${kuboToken}` } : {};
+  const kubo = createKuboClient(process.env.TEST_KUBO_URL, kuboToken);
   const repository = await kubo.repoStat();
   assert.ok(repository.sizeBytes >= 0);
   assert.ok(repository.storageTargetBytes > 0);
+  const nodeStats = await kubo.nodeStats();
+  assert.match(nodeStats.version, /^0\.43\./);
+  assert.ok(nodeStats.peerCount >= 0);
+  assert.ok(Date.parse(nodeStats.startedAt) <= Date.now());
+  assert.ok(Array.isArray(await kubo.recursivePinRoots()));
+  if (kuboToken) {
+    const rpc = (path, headers = {}) => fetch(`${process.env.TEST_KUBO_URL}/api/v0/${path}`, { method: "POST", headers });
+    assert.equal((await rpc("id")).status, 403);
+    assert.equal((await rpc("id", rpcHeaders)).status, 200);
+    assert.equal((await rpc("config/show", rpcHeaders)).status, 403);
+  }
   let availableBlocks = 1000n;
   const diskGuard = createDiskGuard({
     volumePath: "volume",
@@ -93,20 +106,22 @@ test("upload, pin and remove with isolated Kubo and MongoDB", {
   const directUrl = new URL("/api/v0/pin/add", process.env.TEST_KUBO_URL);
   directUrl.searchParams.set("arg", directCid);
   directUrl.searchParams.set("recursive", "false");
-  assert.equal((await fetch(directUrl, { method: "POST" })).status, 200);
+  assert.equal((await fetch(directUrl, { method: "POST", headers: rpcHeaders })).status, 200);
   assert.equal(await kubo.isDirectlyPinned(directCid), true);
   const directRecord = await service.create("a", directUpload.cid, "direct");
   await service.remove("a", directRecord.requestid);
   assert.equal(await kubo.isPinned(directCid), true);
   await kubo.pinRemove(directCid);
 
-  const emptyRawCid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
-  const putEmpty = await fetch(`${process.env.TEST_KUBO_URL}/api/v0/block/put?format=raw`, {
-    method: "POST",
-    body: (() => { const form = new FormData(); form.append("file", new Blob([])); return form; })(),
-  });
-  assert.equal(putEmpty.status, 200);
-  assert.equal((await kubo.statCid(emptyRawCid, 0)).size, 0);
+  if (!kuboToken) {
+    const emptyRawCid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+    const putEmpty = await fetch(`${process.env.TEST_KUBO_URL}/api/v0/block/put?format=raw`, {
+      method: "POST",
+      body: (() => { const form = new FormData(); form.append("file", new Blob([])); return form; })(),
+    });
+    assert.equal(putEmpty.status, 200);
+    assert.equal((await kubo.statCid(emptyRawCid, 0)).size, 0);
+  }
 
   const largePath = join(dir, "large.bin");
   await writeFile(largePath, crypto.randomBytes(700000));
@@ -146,7 +161,14 @@ test("upload, pin and remove with isolated Kubo and MongoDB", {
   assert.equal(accepted.status, "pinned");
   const catUrl = new URL("/api/v0/cat", process.env.TEST_KUBO_URL);
   catUrl.searchParams.set("arg", accepted.cid);
-  assert.equal(await (await fetch(catUrl, { method: "POST" })).text(), contents[acceptedIndex]);
+  if (kuboToken) {
+    assert.equal((await fetch(catUrl, { method: "POST", headers: rpcHeaders })).status, 403);
+    const gatewayUrl = new URL(`/ipfs/${accepted.cid}`, process.env.TEST_KUBO_URL);
+    gatewayUrl.port = "8080";
+    assert.equal(await (await fetch(gatewayUrl)).text(), contents[acceptedIndex]);
+  } else {
+    assert.equal(await (await fetch(catUrl, { method: "POST" })).text(), contents[acceptedIndex]);
+  }
   const list = await (await fetch(`${api}/pins`, { headers: { Authorization: "Bearer test-token" } })).json();
   assert.equal(list.count, 1);
   assert.deepEqual(list.results, [accepted]);
@@ -161,6 +183,11 @@ test("upload, pin and remove with isolated Kubo and MongoDB", {
   assert.equal(storage.quotas.guests.usedBytes, (await users.findOne({ ownerId: "a" })).volumeBytes);
   assert.ok(storage.repository.storageTargetBytes > 0);
   assert.equal(storage.disks["kubo-volume"].totalBytes, 4096000);
+  const nodeResponse = await fetch(`${api}/admin/node`, { headers: { Authorization: "Bearer test-token" } });
+  assert.equal(nodeResponse.status, 200);
+  const nodeHealth = await nodeResponse.json();
+  assert.equal(nodeHealth.pins.pinned, 1);
+  assert.equal(nodeHealth.pins.missingRoots, 0);
   availableBlocks = 150n;
   let addCalled = false;
   const originalAdd = kubo.add;
@@ -251,6 +278,7 @@ test("pin service with isolated MongoDB", { skip: !mongoUri }, async (t) => {
     },
     async isPinned(cid) { return pinned.has(cid); },
     async isDirectlyPinned() { return false; },
+    async recursivePinRoots() { return [...pinned]; },
     async pinAdd(cid) {
       pinned.add(cid);
       if (failAdd) { failAdd = false; throw new Error("connection lost after add"); }
@@ -350,15 +378,35 @@ test("pin service with isolated MongoDB", { skip: !mongoUri }, async (t) => {
   await t.test("recovers when Kubo succeeds but the connection fails", async () => {
     failAdd = true;
     await assert.rejects(service.create("a", "two", "two"), /connection lost after add/);
-    assert.equal((await pins.findOne({ ownerId: "a", canonicalCid: "two" })).status, "pinning");
+    const failedPin = await pins.findOne({ ownerId: "a", canonicalCid: "two" });
+    assert.equal(failedPin.status, "pinning");
+    assert.ok(failedPin.lastFailureAt instanceof Date);
+    assert.equal((await service.healthSummary()).failedPending, 1);
     await service.initialize();
     const record = await pins.findOne({ ownerId: "a", canonicalCid: "two" });
     assert.equal(record.status, "pinned");
+    assert.equal(record.lastFailureAt, undefined);
     failRemove = true;
     await assert.rejects(service.remove("a", record.requestId), /connection lost after remove/);
+    assert.ok((await pins.findOne({ _id: record._id })).lastFailureAt instanceof Date);
+    assert.equal((await service.healthSummary()).failedPending, 1);
     await service.initialize();
     assert.equal(await pins.findOne({ _id: record._id }), null);
     assert.equal((await users.findOne({ ownerId: "a" })).volumeBytes, 0);
+  });
+
+  await t.test("health compares unique recorded roots without modifying pins", async () => {
+    const one = await service.create("a", "one", "one");
+    const shared = await service.create("b", "one", "one");
+    pinned.delete("one");
+    const snapshot = await service.healthSummary();
+    assert.equal(snapshot.pinned, 2);
+    assert.equal(snapshot.missingRoots, 1);
+    assert.equal(snapshot.extraRoots, 1);
+    assert.equal(pinned.has("one"), false);
+    pinned.add("one");
+    await service.remove("a", one.requestid);
+    await service.remove("b", shared.requestid);
   });
 
   await t.test("retries quota updates before finalizing interrupted changes", async () => {

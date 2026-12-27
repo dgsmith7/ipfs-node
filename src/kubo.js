@@ -8,7 +8,8 @@ export class KuboError extends Error {
   }
 }
 
-export function createKuboClient(baseUrl) {
+export function createKuboClient(baseUrl, token) {
+  const authHeaders = token ? { Authorization: `Bearer ${token}` } : {};
   async function rpc(command, options = {}) {
     const url = new URL(`/api/v0/${command}`, baseUrl);
     for (const [key, value] of Object.entries(options.query ?? {})) {
@@ -16,7 +17,7 @@ export function createKuboClient(baseUrl) {
     }
     const response = await fetch(url, {
       method: "POST",
-      headers: options.headers,
+      headers: { ...authHeaders, ...options.headers },
       body: options.body,
       signal: AbortSignal.timeout(options.timeout ?? 30000),
     });
@@ -42,7 +43,7 @@ export function createKuboClient(baseUrl) {
     const url = new URL("/api/v0/pin/ls", baseUrl);
     url.searchParams.set("arg", cid);
     url.searchParams.set("type", type);
-    const response = await fetch(url, { method: "POST", signal: AbortSignal.timeout(30000) });
+    const response = await fetch(url, { method: "POST", headers: authHeaders, signal: AbortSignal.timeout(30000) });
     const text = await response.text();
     let data;
     try {
@@ -91,6 +92,7 @@ export function createKuboClient(baseUrl) {
       const abort = new AbortController();
       const response = await fetch(url, {
         method: "POST",
+        headers: authHeaders,
         signal: AbortSignal.any([abort.signal, AbortSignal.timeout(300000)]),
       });
       if (!response.ok || !response.body) {
@@ -184,6 +186,48 @@ export function createKuboClient(baseUrl) {
         query: { type: "all", quiet: "false", names: "true" },
         timeout: 30000,
       });
+    },
+
+    async recursivePinRoots() {
+      const data = await rpc("pin/ls", {
+        query: { type: "recursive", "cid-base": "base32" },
+      });
+      if (Object.keys(data).length === 0) return [];
+      if (!data.Keys || typeof data.Keys !== "object" || Array.isArray(data.Keys)) {
+        throw new KuboError("Invalid Kubo recursive pin list");
+      }
+      return Object.keys(data.Keys);
+    },
+
+    async nodeStats() {
+      const metricsUrl = new URL("/debug/metrics/prometheus", baseUrl);
+      const [peers, bandwidth, version, metricsResponse] = await Promise.all([
+        rpc("swarm/peers", { timeout: 5000 }),
+        rpc("stats/bw", { timeout: 5000 }),
+        rpc("version", { timeout: 5000 }),
+        fetch(metricsUrl, { headers: authHeaders, signal: AbortSignal.timeout(5000) }),
+      ]);
+      if (!metricsResponse.ok) throw new KuboError("Kubo process metrics unavailable");
+      const metrics = await metricsResponse.text();
+      const start = /^process_start_time_seconds ([0-9.eE+-]+)$/m.exec(metrics);
+      const startedAtSeconds = start ? Number(start[1]) : NaN;
+      if ((peers.Peers !== null && !Array.isArray(peers.Peers)) ||
+          (peers.Peers ?? []).some((peer) => typeof peer.Peer !== "string" || !peer.Peer) ||
+          ![bandwidth.TotalIn, bandwidth.TotalOut].every((value) => Number.isSafeInteger(value) && value >= 0) ||
+          ![bandwidth.RateIn, bandwidth.RateOut].every((value) => typeof value === "number" && Number.isFinite(value) && value >= 0) ||
+          typeof version.Version !== "string" || !/^[0-9A-Za-z.+-]{1,80}$/.test(version.Version) ||
+          !Number.isFinite(startedAtSeconds) || startedAtSeconds <= 0 || startedAtSeconds > Date.now() / 1000 + 60) {
+        throw new KuboError("Invalid Kubo node statistics");
+      }
+      return {
+        peerCount: new Set((peers.Peers ?? []).map((peer) => peer.Peer)).size,
+        bandwidth: {
+          totalInBytes: bandwidth.TotalIn, totalOutBytes: bandwidth.TotalOut,
+          rateInBytesPerSecond: bandwidth.RateIn, rateOutBytesPerSecond: bandwidth.RateOut,
+        },
+        version: version.Version,
+        startedAt: new Date(startedAtSeconds * 1000).toISOString(),
+      };
     },
 
     async repoStat() {

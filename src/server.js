@@ -22,7 +22,10 @@ const guestCapacityBytes = positiveInteger("GUEST_CAPACITY_BYTES", 2000000000);
 const guestAccountCapacityBytes = positiveInteger("GUEST_ACCOUNT_CAPACITY_BYTES", 250000000);
 const mongoDbName = process.env.MONGO_DB ?? "ipfs_pinning";
 const kuboRpcUrl = required("KUBO_RPC_URL");
+const kuboRpcToken = required("KUBO_RPC_TOKEN");
+if (!/^[A-Za-z0-9_-]{43}$/.test(kuboRpcToken)) throw new Error("KUBO_RPC_TOKEN must be a 43-character base64url secret");
 const initialToken = required("INITIAL_API_TOKEN");
+if (kuboRpcToken === initialToken) throw new Error("KUBO_RPC_TOKEN must be separate from INITIAL_API_TOKEN");
 const uploadDir = join(tmpdir(), "dgs-ipfs-uploads");
 const diskGuard = createDiskGuard({
   volumePath: required("IPFS_VOLUME_MONITOR_PATH"),
@@ -70,7 +73,7 @@ await apiTokens.updateOne(
   { upsert: true }
 );
 
-const kubo = createKuboClient(kuboRpcUrl);
+const kubo = createKuboClient(kuboRpcUrl, kuboRpcToken);
 const pinService = createPinService({
   users, pins, kubo, maxPinBytes, maxDagBlocks, guestCapacityBytes, guestAccountCapacityBytes, diskGuard,
 });
