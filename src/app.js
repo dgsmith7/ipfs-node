@@ -8,6 +8,7 @@ import multer from "multer";
 import { KuboError } from "./kubo.js";
 import { isGuestOwnerId, PinError } from "./pins.js";
 import { createMutationQueue } from "./mutation-queue.js";
+import { directoryUpload } from "./directory-upload.js";
 
 export async function createApp({ mongo, mongoDbName, apiTokens, pins, kubo, pinService, maxUploadBytes, logger, tokenHash, uploadDir }) {
   await mkdir(uploadDir, { recursive: true, mode: 0o700 });
@@ -21,6 +22,7 @@ export async function createApp({ mongo, mongoDbName, apiTokens, pins, kubo, pin
   app.use(express.json({ limit: "1mb" }));
 
   const upload = multer({ dest: uploadDir, limits: { fileSize: maxUploadBytes, files: 1 } });
+  const uploadDirectory = directoryUpload(uploadDir, maxUploadBytes);
   const mutationQueue = createMutationQueue();
 
   function cidLooksValid(cid) {
@@ -122,6 +124,44 @@ export async function createApp({ mongo, mongoDbName, apiTokens, pins, kubo, pin
   }, authenticate, requireRead, async (req, res) => res.json(await pinService.accountSummary(req.ownerId)));
 
   app.use("/pins", authenticate);
+
+  app.post("/pins/directory", requireWrite, async (req, res) => {
+    const release = await mutationQueue.acquire();
+    try {
+      if (res.destroyed) return;
+      if (!req.is("multipart/form-data")) throw new PinError("A multipart directory upload is required", 415);
+      await pinService.requireActiveOwner(req.ownerId);
+      await pinService.requirePinCapacity(req.ownerId);
+      await uploadDirectory(req, res);
+      let result;
+      let failure;
+      let failed = false;
+      try {
+        if (!req.files?.length) throw new PinError("At least one file is required", 400);
+        if (Object.keys(req.body).some((key) => key !== "name") ||
+            (req.body.name !== undefined && (typeof req.body.name !== "string" ||
+              !req.body.name.trim() || req.body.name.length > 255))) {
+          throw new PinError("Invalid directory name", 400);
+        }
+        if (res.destroyed) return;
+        const uploaded = await kubo.addDirectory(req.files);
+        result = await pinService.create(req.ownerId, uploaded.cid, req.body.name || "Directory");
+      } catch (error) {
+        failed = true;
+        failure = error;
+      } finally {
+        const cleanup = await Promise.allSettled(req.files.map((file) => unlink(file.path)));
+        const failures = cleanup.filter((result) => result.status === "rejected").map((result) => result.reason);
+        if (failures.length) {
+          throw new AggregateError(failed ? [failure, ...failures] : failures, "Directory upload cleanup failed");
+        }
+      }
+      if (failed) throw failure;
+      return res.status(202).json(result);
+    } finally {
+      release();
+    }
+  });
 
   app.post("/pins", requireWrite, async (req, res) => {
     const release = await mutationQueue.acquire();
@@ -353,9 +393,11 @@ export async function createApp({ mongo, mongoDbName, apiTokens, pins, kubo, pin
     next();
   }, authenticate, requireAdmin);
 
-  app.use((error, _req, res, _next) => {
+  app.use((error, req, res, _next) => {
     if (error instanceof multer.MulterError) {
-      return res.status(error.code === "LIMIT_FILE_SIZE" ? 413 : 400).json({ error: error.message });
+      const tooLarge = error.code === "LIMIT_FILE_SIZE" ||
+        (req.path === "/pins/directory" && ["LIMIT_FILE_COUNT", "LIMIT_PART_COUNT"].includes(error.code));
+      return res.status(tooLarge ? 413 : 400).json({ error: error.message });
     }
     if (error instanceof PinError) {
       if (error.status === 503) res.set("Retry-After", "5");

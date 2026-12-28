@@ -102,6 +102,22 @@ curl -X POST \
   https://pin.example.com/pins
 ```
 
+Upload a directory as one recursively pinned root:
+
+```sh
+curl -X POST \
+  -H "Authorization: Bearer $INITIAL_API_TOKEN" \
+  -F 'files=@metadata/1.json;filename=1.json' \
+  -F 'files=@metadata/7.json;filename=7.json' \
+  -F 'files=@metadata/sub/other.json;filename=sub%2Fother.json' \
+  -F 'name=collection-metadata' \
+  https://pin.example.com/pins/directory
+```
+
+Each `files` part supplies a file and its UTF-8 percent-encoded relative path in the multipart `filename`: use JavaScript's `encodeURIComponent(path)` or Python's `urllib.parse.quote(path, safe="")`. Encode literal `%` as `%25` to preserve it. The HTTP 202 response is the usual pin record; its `cid` is the directory root, so the example file is addressable as `ipfs://<cid>/7.json`. Nested paths are supported. Send at least one file and at most 1,000; empty directories cannot be represented. Decoded paths must be relative, use `/` separators, have no drive prefix, empty, `.` or `..` components, backslashes or control characters, and contain no duplicates or file/directory conflicts. Paths are limited to 32 components, 255 UTF-8 bytes per component and 1,024 UTF-8 bytes overall. `name` is optional and limited to 255 characters.
+
+The sum of file bytes must not exceed `MAX_UPLOAD_BYTES`, regardless of multipart overhead. The resulting directory DAG is also subject to `MAX_PIN_BYTES`, `MAX_DAG_BLOCKS`, owner quota and disk safeguards. It is charged and managed as a single root; files referenced inside metadata are not automatically pinned. A different file, filename or directory structure changes the immutable root CID. If the connection is lost, the operation may still complete: inspect your pin records before retrying.
+
 List, inspect, and remove pins:
 
 ```sh
@@ -184,7 +200,7 @@ The preview gateway accepts only `GET` and `HEAD` requests under `/ipfs/` and pr
 
 Pin changes are serialized by one app instance. The `app_lock` Docker volume prevents two instances in the **same Compose project on the same Docker host** from running at once. Do not run another app instance using a different Compose project, Docker host, or lock volume against the same MongoDB and Kubo node, and do not modify Kubo pins directly while the service is running. Those operations bypass the lock.
 
-Quota is charged separately to each owner for the encoded, unique blocks reachable from each pinned root. Duplicate references to the same root by the same owner count once; different roots are charged separately even when they share blocks. `MAX_UPLOAD_BYTES` limits the incoming file size (default 100,000,000 bytes). `MAX_PIN_BYTES` limits the measured DAG size for a new file or CID (default 100,000,000 bytes), and `MAX_DAG_BLOCKS` limits its distinct blocks (default 100,000). DAG encoding overhead means a file just below the upload limit may exceed the pin limit. Once eight pin changes are waiting, additional changes receive HTTP 503; retry later.
+Quota is charged separately to each owner for the encoded, unique blocks reachable from each pinned root. Duplicate references to the same root by the same owner count once; different roots are charged separately even when they share blocks. `MAX_UPLOAD_BYTES` limits the incoming file size, or the aggregate file bytes in one directory upload (default 100,000,000 bytes). `MAX_PIN_BYTES` limits the measured DAG size for a new file, directory or CID (default 100,000,000 bytes), and `MAX_DAG_BLOCKS` limits its distinct blocks (default 100,000). DAG encoding overhead means an upload just below the upload limit may exceed the pin limit. Once eight pin changes are waiting, additional changes receive HTTP 503; retry later.
 
 The initial configuration in `.env.example` sets `ADMIN_CAPACITY_BYTES=6000000000` (6 GB) for the `admin` owner and `GUEST_CAPACITY_BYTES=2000000000` (2 GB) shared across all other owners. Each guest is also subject to their own `capacityBytes` quota; shared CIDs are charged to each guest separately. `GUEST_ACCOUNT_CAPACITY_BYTES` defaults to 250,000,000 bytes for newly provisioned guests only; changing it does not alter existing guest quotas or reserve space in the shared budget. Change these environment values and recreate the app to adjust the budgets. `ADMIN_CAPACITY_BYTES` overrides the admin's stored quota at each app startup, including for an existing account. If it is unset, an existing admin quota is left unchanged, while `DEFAULT_CAPACITY_BYTES` (default 1 GB) sets the capacity of a newly created admin. Lowering a quota does not remove existing pins, but can prevent new ones. These accounting limits do not reserve physical disk space for the admin and are not a physical disk cap.
 

@@ -79,6 +79,24 @@ export function createKuboClient(baseUrl, token) {
       return { cid: result.Hash };
     },
 
+    async addDirectory(files) {
+      const form = new FormData();
+      const sorted = [...files].sort((a, b) => Buffer.compare(Buffer.from(a.originalname), Buffer.from(b.originalname)));
+      for (const file of sorted) {
+        const blob = await openAsBlob(file.path, { type: "application/octet-stream" });
+        form.append("file", blob, encodeURIComponent(file.originalname));
+      }
+      const result = await rpc("add", {
+        query: { pin: false, "wrap-with-directory": true },
+        body: form,
+        timeout: 300000,
+      });
+      if (result.Name !== "" || typeof result.Hash !== "string" || !result.Hash) {
+        throw new KuboError("Kubo did not return the directory root");
+      }
+      return { cid: result.Hash };
+    },
+
     async canonicalCid(cid) {
       const data = await rpc("cid/base32", { query: { arg: cid } });
       if (data.ErrorMsg || !data.Formatted) throw new KuboError("CID could not be normalized", 400);
